@@ -55,7 +55,7 @@ pub async fn redeliver(
     h: HeaderMap,
 ) -> ApiResult {
     admin(&a, &h)?;
-    if !crate::resilience::disk_ok(&a) {
+    if !crate::resilience::storage_admits(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -86,7 +86,7 @@ pub async fn redeliver(
     if pending > a.cfg.max_pending
         || destination > a.cfg.max_destination_pending
         || stored > a.cfg.max_stored_bytes
-        || !crate::resilience::disk_ok(&a)
+        || !crate::resilience::storage_admits(&a)
     {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
