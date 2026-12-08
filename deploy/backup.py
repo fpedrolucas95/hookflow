@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import os
+import re
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -37,11 +38,33 @@ def copy_database(source: Path, destination: Path):
             except FileNotFoundError: pass
 
 
+def rotate_backups(directory: Path, keep: int):
+    """Delete only recognized regular backup files after a successful backup."""
+    if not 1 <= keep <= 365:
+        raise ValueError("keep must be between 1 and 365")
+    pattern = re.compile(r"hookflow-\d{8}T\d{6}Z\.db")
+    files = sorted((p for p in directory.iterdir()
+                    if pattern.fullmatch(p.name) and not p.is_symlink()
+                    and p.is_file()), key=lambda p: p.name, reverse=True)
+    for p in files[keep:]:
+        p.unlink()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['backup', 'restore-new'])
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
+    parser.add_argument('--keep', type=int, choices=range(1, 366))
     args = parser.parse_args()
+    if args.keep is not None and args.operation != 'backup':
+        parser.error('--keep requires backup')
     copy_database(args.source, args.destination)
+    if args.keep is not None:
+        rotate_backups(args.destination.parent, args.keep)
     print(f'Validated copy: {args.destination}')
