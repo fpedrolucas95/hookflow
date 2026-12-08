@@ -103,8 +103,8 @@ async fn process(a: &App) -> anyhow::Result<bool> {
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
-    let rows=sqlx::query("SELECT id,source,event_type,processing_state,processing_error,config_revision,created_at FROM events ORDER BY CASE processing_state WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,created_at DESC,id LIMIT 100").fetch_all(&a.pool).await?;
-    let items:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"state":r.get::<String,_>("processing_state"),"error":r.get::<Option<String>,_>("processing_error"),"revision":r.get::<Option<i64>,_>("config_revision"),"created_at":r.get::<i64,_>("created_at")})).collect();
+    let rows=sqlx::query("SELECT id,source,event_type,processing_state,processing_error,processing_next_at,config_revision,created_at FROM events ORDER BY CASE processing_state WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,created_at DESC,id LIMIT 100").fetch_all(&a.pool).await?;
+    let items:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"state":r.get::<String,_>("processing_state"),"error":r.get::<Option<String>,_>("processing_error"),"next_at":r.get::<i64,_>("processing_next_at"),"revision":r.get::<Option<i64>,_>("config_revision"),"created_at":r.get::<i64,_>("created_at")})).collect();
     Ok((
         [("cache-control", "no-store")],
         Json(json!({"items":items})),
