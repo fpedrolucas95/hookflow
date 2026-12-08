@@ -237,9 +237,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     if let Some(env) = &d.bearer_env {
         match config::secret(env) {
             Ok(s) => request = request.bearer_auth(s),
-            Err(_) => {
-                return DeliveryOutcome::failure(false, "destination credential unavailable")
-            }
+            Err(_) => return DeliveryOutcome::failure(false, "destination credential unavailable"),
         }
     }
     match request.send().await {
