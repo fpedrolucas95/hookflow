@@ -42,6 +42,7 @@ database="{tmp}/test.db"
 admin_token_env="HF_ADMIN"
 max_payload_bytes=65536
 max_pending=10
+max_destination_pending=1
 max_events=20
 retention_days=7
 allowed_private_targets = {{ "http://127.0.0.1:{sink.server_port}" = ["127.0.0.1"] }}
@@ -137,6 +138,24 @@ destinations=["sink"]
         assert request('/admin/config',TOKEN,{'revision':snapshot['revision'],'integrations':config},method='PUT')[0]==200
         assert request('/admin/inbox/'+failed['id']+'/reprocess',TOKEN,method='POST')[0]==202
         wait_for(lambda:any(e['id']==failed['id'] and e['state']=='processed' for e in request('/admin/inbox',TOKEN)[1]['items']))
+        # Wait for previous work to finish before filling the destination quota.
+        wait_for(lambda:all(d['state']=='delivered' for d in request('/admin/deliveries',TOKEN)[1]['deliveries']))
+        assert request('/admin/destination-control/sink',TOKEN,{'paused':True})[0]==200
+        def submit(ident):
+            status, event=request('/hooks/test',SECRET,{'x':1},{'X-Event-ID':ident,'X-Event-Type':'test.created'})
+            assert status==202
+            return event['id']
+        def find_event(ident):
+            return next(e for e in request('/admin/inbox',TOKEN)[1]['items'] if e['id']==ident)
+        first=submit('capacity-first')
+        wait_for(lambda:find_event(first)['state']=='processed')
+        second=submit('capacity-second')
+        wait_for(lambda:find_event(second)['next_at']>0)
+        assert find_event(second)['state']=='pending'
+        assert request('/admin/destination-control/sink',TOKEN,{'paused':False})[0]==200
+        wait_for(lambda:find_event(second)['state']=='processed',timeout=50)
+        wait_for(lambda:any(d['event_id']==second and d['state']=='delivered' for d in request('/admin/deliveries',TOKEN)[1]['deliveries']))
+        assert sum(d['event_id']==second for d in request('/admin/deliveries',TOKEN)[1]['deliveries'])==1
         print('Smoke test passed')
     finally:
         if p.poll() is None:p.terminate();p.wait(timeout=10)
