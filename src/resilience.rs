@@ -17,6 +17,21 @@ pub fn disk_ok(a: &App) -> bool {
         .unwrap_or(std::path::Path::new("."));
     fs2::available_space(parent).is_ok_and(|n| n >= a.cfg.min_free_bytes)
 }
+pub fn storage_admits(a: &App) -> bool {
+    if !disk_ok(a) {
+        return false;
+    }
+    let bytes = ["", "-wal", "-shm"].iter().try_fold(0u64, |sum, suffix| {
+        let mut path = a.cfg.database.as_os_str().to_os_string();
+        path.push(suffix);
+        match std::fs::metadata(path) {
+            Ok(meta) => Some(sum.saturating_add(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(sum),
+            Err(_) => None,
+        }
+    });
+    bytes.is_some_and(|n| n < a.cfg.max_database_bytes)
+}
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
     let now = db::now();
