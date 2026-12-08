@@ -94,6 +94,7 @@ pub async fn retry_now(State(a): State<App>, h: HeaderMap, Path(id): Path<String
     }
     sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome) VALUES(?,0,?,'manual expedite')").bind(&id).bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
+    a.delivery_wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"id":id,"state":"pending"})),
