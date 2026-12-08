@@ -50,6 +50,10 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
         let sql = format!("DELETE FROM {table} WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination={table}.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))");
         sqlx::query(&sql).bind(&names).execute(&a.pool).await?;
     }
+    // Reclaim reusable WAL disk space; never VACUUM in the worker loop.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&a.pool)
+        .await?;
     Ok(())
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
