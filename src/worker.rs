@@ -10,13 +10,13 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => Duration::from_millis(10),
-            Ok(false) => Duration::from_millis(500),
+            Ok(false) => Duration::from_secs(5),
             Err(e) => {
                 tracing::error!(error=%e,"worker database error");
                 Duration::from_secs(2)
             }
         };
-        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=stop.changed()=>{} }
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=a.delivery_wake.notified()=>{}, _=stop.changed()=>{} }
     }
 }
 pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
@@ -38,6 +38,18 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
     // Keep the newest 10,000 operational records; remove at most 500 per pass.
     sqlx::query("DELETE FROM operational_audit WHERE id IN (SELECT id FROM operational_audit WHERE id < (SELECT id FROM operational_audit ORDER BY id DESC LIMIT 1 OFFSET 9999) ORDER BY id LIMIT 500)").execute(&a.pool).await?;
     sqlx::query("DELETE FROM config_revisions WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.config_revision=config_revisions.revision) AND revision!=(SELECT revision FROM integration_config WHERE singleton=1)").execute(&a.pool).await?;
+    if let Some(days) = a.cfg.failure_retention_days {
+        let failed_cutoff = db::now() - days * 86400;
+        sqlx::query("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE processing_state='failed' AND created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries WHERE event_id=events.id) LIMIT 500)").bind(failed_cutoff).execute(&a.pool).await?;
+        sqlx::query("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state='dead' AND updated_at<? LIMIT 500)").bind(failed_cutoff).execute(&a.pool).await?;
+    }
+    let current = a.integrations.read().await;
+    let names: Vec<_> = current.integrations.destinations.keys().collect();
+    let names = serde_json::to_string(&names)?;
+    for table in ["destination_schedule", "destination_control"] {
+        let sql = format!("DELETE FROM {table} WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination={table}.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))");
+        sqlx::query(&sql).bind(&names).execute(&a.pool).await?;
+    }
     Ok(())
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
@@ -131,6 +143,10 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
             .await?;
     }
     tx.commit().await?;
+    a.delivery_wake.notify_one();
+    if ok {
+        a.inbox_wake.notify_one();
+    }
     tracing::info!(delivery=%id,state,attempt,"delivery result");
     Ok(())
 }
