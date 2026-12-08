@@ -80,11 +80,20 @@ pub async fn redeliver(
             .fetch_one(&mut *tx)
             .await?;
     let destination:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=(SELECT destination FROM deliveries WHERE id=?) AND state IN ('pending','running','dead')").bind(&id).fetch_one(&mut *tx).await?;
+    let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let destination_bytes: i64 = sqlx::query_scalar(crate::inbox::DESTINATION_BYTES)
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
     let stored: i64 = sqlx::query_scalar(crate::inbox::STORED_BYTES)
         .fetch_one(&mut *tx)
         .await?;
     if pending > a.cfg.max_pending
-        || destination > a.cfg.max_destination_pending
+        || destination > a.cfg.destination_pending_limit(&name)
+        || destination_bytes > a.cfg.destination_byte_limit(&name)
         || stored > a.cfg.max_stored_bytes
         || !crate::resilience::storage_admits(&a)
     {
