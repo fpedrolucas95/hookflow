@@ -23,7 +23,7 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => 10,
-            Ok(false) => 30000,
+            Ok(false) => next_wait(&a).await.unwrap_or(5000),
             Err(e) => {
                 tracing::error!(error=%e,"inbox processing error");
                 2000
@@ -31,6 +31,14 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         };
         tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=a.inbox_wake.notified()=>{},_=stop.changed()=>{}}
     }
+}
+async fn next_wait(a: &App) -> anyhow::Result<u64> {
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT min(processing_next_at) FROM events WHERE processing_state='pending'",
+    )
+    .fetch_one(&a.pool)
+    .await?;
+    Ok(due.map_or(30000, |at| ((at - db::now()).clamp(1, 30) * 1000) as u64))
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
     let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' AND e.processing_next_at<=? ORDER BY e.created_at,e.id LIMIT 1").bind(db::now()).fetch_optional(&a.pool).await? else{return Ok(false)};
