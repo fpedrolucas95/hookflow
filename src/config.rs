@@ -131,7 +131,8 @@ impl Config {
             || !(1..=100000).contains(&c.max_pending)
             || !(1..=100000).contains(&c.max_events)
             || !(1..=365).contains(&c.retention_days)
-            || c.failure_retention_days.is_some_and(|days| !(1..=365).contains(&days))
+            || c.failure_retention_days
+                .is_some_and(|days| !(1..=365).contains(&days))
             || !(1..=128).contains(&c.max_http_concurrency)
             || !(16 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&c.max_database_bytes)
             || c.max_database_bytes <= c.max_stored_bytes as u64
