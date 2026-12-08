@@ -77,7 +77,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         }
     }
     if destination_full
-        || !crate::resilience::disk_ok(a)
+        || !crate::resilience::storage_admits(a)
         || stored + extra > a.cfg.max_stored_bytes
         || pending + targets.len() as i64 > a.cfg.max_pending
     {
