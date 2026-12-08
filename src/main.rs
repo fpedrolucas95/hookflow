@@ -376,7 +376,10 @@ async fn main() -> anyhow::Result<()> {
             get(playground::read).delete(playground::remove),
         )
         .route("/admin/playground/{id}/{rid}", get(playground::detail))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), admit_http))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            admit_http,
+        ))
         .with_state(app);
     tracing::info!(listen=%cfg.listen,"HookFlow started");
     let result = axum::serve(listener, router)
