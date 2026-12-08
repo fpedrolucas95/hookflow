@@ -209,13 +209,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         match config::secret(env).and_then(|s| crate::protocol::signing_key(&s)) {
             Ok(key) => Some(crate::protocol::sign(&key, id, db::now(), &body)),
             Err(_) => {
-                return (
-                    false,
-                    false,
-                    "destination signing key unavailable".into(),
-                    None,
-                    None,
-                )
+                return DeliveryOutcome::failure(false, "destination signing key unavailable")
             }
         }
     } else {
@@ -240,13 +234,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         match config::secret(env) {
             Ok(s) => request = request.bearer_auth(s),
             Err(_) => {
-                return (
-                    false,
-                    false,
-                    "destination credential unavailable".into(),
-                    None,
-                    None,
-                )
+                return DeliveryOutcome::failure(false, "destination credential unavailable")
             }
         }
     }
