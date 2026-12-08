@@ -77,8 +77,12 @@ fn render(
                 &owned
             }
         };
-        size = size
-            .saturating_add(serde_json::to_vec(key)?.len() + serde_json::to_vec(value)?.len() + 2);
+        size = size.saturating_add(
+            serde_json::to_vec(key)?.len()
+                + serde_json::to_vec(value)?.len()
+                + 1
+                + usize::from(!obj.is_empty()),
+        );
         if size > limit {
             bail!("mapped payload exceeds limit");
         }
@@ -158,6 +162,16 @@ mod tests {
         );
         assert!(plan(&c, "s", "e", &json!({}), 1024).is_err());
         assert!(plan(&c, "s", "e", &json!({"x":"a".repeat(1024)}), 1024).is_err());
+    }
+    #[test]
+    fn exact_payload_limit() {
+        let mapping: Mapping =
+            serde_json::from_value(json!({"x":{"kind":"literal","value":1}})).unwrap();
+        assert_eq!(
+            render(&mapping, "s", "e", &json!({}), 7).unwrap(),
+            b"{\"x\":1}"
+        );
+        assert!(render(&mapping, "s", "e", &json!({}), 6).is_err());
     }
     #[test]
     fn overlap_and_legacy() {

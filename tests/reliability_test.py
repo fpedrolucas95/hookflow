@@ -1,4 +1,5 @@
 import pathlib,sqlite3,unittest,tempfile,concurrent.futures
+from contextlib import closing
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 SQL=lambda name:(ROOT/'sql'/f'{name}.sql').read_text()
 SCHEMA=(ROOT/'schema.sql').read_text()
@@ -21,7 +22,8 @@ class Reliability(unittest.TestCase):
   self.db.execute("UPDATE deliveries SET max_attempts=1 WHERE id='a'");self.claim(2,'old');self.db.execute(SQL('recover'),(62,));self.assertEqual(self.db.execute("SELECT state FROM deliveries WHERE id='a'").fetchone()[0],'dead')
  def test_concurrent_claims(self):
   def run(i):
-   with sqlite3.connect(self.path,timeout=5) as c:return c.execute(SQL('claim'),(2,str(i))).fetchone()
+   with closing(sqlite3.connect(self.path,timeout=5)) as c:
+    with c:return c.execute(SQL('claim'),(2,str(i))).fetchone()
   with concurrent.futures.ThreadPoolExecutor(max_workers=4) as p:r=list(p.map(run,range(4)))
   self.assertEqual(sorted(x[0] for x in r if x),['a','c'])
  def test_failed_inbox_keeps_body(self):

@@ -149,22 +149,6 @@ pub struct Integrations {
     pub destinations: HashMap<String, Destination>,
     pub routes: Vec<Route>,
 }
-impl Integrations {
-    pub fn targets(&self, source: &str, event: &str, payload: &serde_json::Value) -> Vec<String> {
-        let mut found = HashSet::new();
-        for r in &self.routes {
-            if r.source == source
-                && (r.event == "*" || r.event == event)
-                && r.filters.iter().all(|(p, v)| payload.pointer(p) == Some(v))
-            {
-                found.extend(r.destinations.iter().cloned());
-            }
-        }
-        let mut out: Vec<_> = found.into_iter().collect();
-        out.sort();
-        out
-    }
-}
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 64

@@ -78,13 +78,15 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let snapshot: Option<String> = r.get("destination_snapshot");
     let (ok, retry, message, http_status, retry_after) = send(
         a,
-        &dest,
-        snapshot.as_deref(),
-        id,
-        &event_id,
-        &source,
-        &kind,
-        body,
+        DeliveryRequest {
+            name: &dest,
+            snapshot: snapshot.as_deref(),
+            id,
+            event_id: &event_id,
+            source: &source,
+            kind: &kind,
+            body,
+        },
     )
     .await;
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -129,16 +131,29 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     tracing::info!(delivery=%id,state,attempt,"delivery result");
     Ok(())
 }
+struct DeliveryRequest<'a> {
+    name: &'a str,
+    snapshot: Option<&'a str>,
+    id: &'a str,
+    event_id: &'a str,
+    source: &'a str,
+    kind: &'a str,
+    body: Vec<u8>,
+}
+
 async fn send(
     a: &App,
-    name: &str,
-    snapshot: Option<&str>,
-    id: &str,
-    event_id: &str,
-    source: &str,
-    kind: &str,
-    body: Vec<u8>,
+    delivery: DeliveryRequest<'_>,
 ) -> (bool, bool, String, Option<i64>, Option<i64>) {
+    let DeliveryRequest {
+        name,
+        snapshot,
+        id,
+        event_id,
+        source,
+        kind,
+        body,
+    } = delivery;
     let Some(d) = snapshot.and_then(|s| serde_json::from_str::<config::Destination>(s).ok()) else {
         return (
             false,
