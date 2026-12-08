@@ -23,7 +23,7 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => 10,
-            Ok(false) => 5000,
+            Ok(false) => 30000,
             Err(e) => {
                 tracing::error!(error=%e,"inbox processing error");
                 2000
