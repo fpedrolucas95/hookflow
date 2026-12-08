@@ -34,6 +34,9 @@ pub struct App {
     integrations: Arc<tokio::sync::RwLock<integrations::Snapshot>>,
     policy: Arc<config::Policy>,
     lab: Arc<playground::Lab>,
+    http_slots: Arc<tokio::sync::Semaphore>,
+    inbox_wake: Arc<tokio::sync::Notify>,
+    delivery_wake: Arc<tokio::sync::Notify>,
 }
 type ApiResult = Result<Response, ApiError>;
 struct ApiError(StatusCode, &'static str);
@@ -114,7 +117,7 @@ async fn ingress(
             StatusCode::BAD_REQUEST,
             "missing or invalid event type",
         ))?;
-    if !resilience::disk_ok(&a) {
+    if !resilience::storage_admits(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -157,7 +160,7 @@ async fn ingress(
         }
         return Ok((StatusCode::OK, Json(json!({"id":old_id,"duplicate":true}))).into_response());
     }
-    if !resilience::disk_ok(&a) {
+    if !resilience::storage_admits(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -187,6 +190,7 @@ async fn ingress(
         ));
     }
     tx.commit().await?;
+    a.inbox_wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"id":id,"state":"pending"})),
@@ -303,6 +307,9 @@ async fn main() -> anyhow::Result<()> {
         integrations: Arc::new(tokio::sync::RwLock::new(snapshot)),
         policy,
         lab: Arc::new(playground::Lab::default()),
+        http_slots: Arc::new(tokio::sync::Semaphore::new(cfg.max_http_concurrency)),
+        inbox_wake: Arc::new(tokio::sync::Notify::new()),
+        delivery_wake: Arc::new(tokio::sync::Notify::new()),
     };
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -369,6 +376,10 @@ async fn main() -> anyhow::Result<()> {
             get(playground::read).delete(playground::remove),
         )
         .route("/admin/playground/{id}/{rid}", get(playground::detail))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            admit_http,
+        ))
         .with_state(app);
     tracing::info!(listen=%cfg.listen,"HookFlow started");
     let result = axum::serve(listener, router)
@@ -383,6 +394,16 @@ async fn main() -> anyhow::Result<()> {
     result?;
     drop(lock);
     Ok(())
+}
+async fn admit_http(
+    State(a): State<App>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(_permit) = a.http_slots.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "HTTP concurrency exceeded").into_response();
+    };
+    next.run(request).await
 }
 async fn shutdown() {
     #[cfg(unix)]

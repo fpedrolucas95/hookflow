@@ -12,6 +12,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 pub const STORED_BYTES:&str="SELECT (SELECT coalesce(sum(length(body)),0) FROM events)+(SELECT coalesce(sum(length(body)),0) FROM delivery_payloads)+(SELECT coalesce(sum(length(body)),0) FROM config_revisions)+(SELECT coalesce(sum(length(destination_snapshot)),0) FROM deliveries)";
+// Charge each destination for its complete outbound payload, even when the original
+// bytes are shared. Include retained deliveries so completed history is bounded too.
+pub const DESTINATION_BYTES: &str = "SELECT coalesce(sum(length(coalesce(p.body,e.body))+coalesce(length(d.destination_snapshot),0)),0) FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN delivery_payloads p ON p.delivery_id=d.id WHERE d.destination=?";
+
 pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
     loop {
         if *stop.borrow() {
@@ -19,17 +23,17 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => 10,
-            Ok(false) => 500,
+            Ok(false) => 5000,
             Err(e) => {
                 tracing::error!(error=%e,"inbox processing error");
                 2000
             }
         };
-        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=stop.changed()=>{}}
+        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=a.inbox_wake.notified()=>{},_=stop.changed()=>{}}
     }
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
-    let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' ORDER BY e.created_at,e.id LIMIT 1").fetch_optional(&a.pool).await? else{return Ok(false)};
+    let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' AND e.processing_next_at<=? ORDER BY e.created_at,e.id LIMIT 1").bind(db::now()).fetch_optional(&a.pool).await? else{return Ok(false)};
     let id: String = r.get("id");
     let source: String = r.get("source");
     let kind: String = r.get("event_type");
@@ -40,7 +44,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
     let plan = engine::plan(&cfg, &source, &kind, &payload, a.cfg.max_payload_bytes);
     let mut tx = a.pool.begin().await?;
     // First statement acquires writer lock and fences concurrent admin changes.
-    let changed=sqlx::query("UPDATE events SET processing_state='processed',processing_error=NULL WHERE id=? AND processing_state='pending'").bind(&id).execute(&mut *tx).await?.rows_affected();
+    let changed=sqlx::query("UPDATE events SET processing_state='processed',processing_error=NULL,processing_next_at=0 WHERE id=? AND processing_state='pending'").bind(&id).execute(&mut *tx).await?.rows_affected();
     if changed == 0 {
         return Ok(true);
     }
@@ -69,20 +73,37 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             .await?;
     let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
     let mut destination_full = false;
-    for (target, _, _, _) in &targets {
+    for (target, mapped, _, snapshot) in &targets {
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=? AND state IN ('pending','running','dead')").bind(target).fetch_one(&mut *tx).await?;
-        if n >= a.cfg.max_destination_pending {
+        let bytes: i64 = sqlx::query_scalar(DESTINATION_BYTES)
+            .bind(target)
+            .fetch_one(&mut *tx)
+            .await?;
+        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64 + snapshot.len() as i64;
+        if charge > a.cfg.destination_byte_limit(target) {
+            sqlx::query("UPDATE events SET processing_state='failed',processing_error='single delivery exceeds destination byte limit' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+        if n >= a.cfg.destination_pending_limit(target)
+            || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(target)
+        {
             destination_full = true;
             break;
         }
     }
+    if targets.len() as i64 > a.cfg.max_pending || extra > a.cfg.max_stored_bytes {
+        sqlx::query("UPDATE events SET processing_state='failed',processing_error='fan-out exceeds configured capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
     if destination_full
-        || !crate::resilience::disk_ok(a)
+        || !crate::resilience::storage_admits(a)
         || stored + extra > a.cfg.max_stored_bytes
         || pending + targets.len() as i64 > a.cfg.max_pending
     {
-        // Explicit recoverable failure rather than head-of-line blocking the inbox.
-        sqlx::query("UPDATE events SET processing_state='failed',processing_error='delivery capacity exceeded; reprocess after freeing capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+        // Keep the original revision and defer without blocking other eligible events.
+        sqlx::query("UPDATE events SET processing_state='pending',processing_error='waiting for delivery capacity',processing_next_at=? WHERE id=?").bind(db::now()+30).bind(&id).execute(&mut *tx).await?;
         tx.commit().await?;
         return Ok(true);
     }
@@ -99,12 +120,14 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         }
     }
     tx.commit().await?;
+    a.delivery_wake.notify_waiters();
+    a.delivery_wake.notify_one();
     Ok(true)
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
-    let rows=sqlx::query("SELECT id,source,event_type,processing_state,processing_error,config_revision,created_at FROM events ORDER BY CASE processing_state WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,created_at DESC,id LIMIT 100").fetch_all(&a.pool).await?;
-    let items:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"state":r.get::<String,_>("processing_state"),"error":r.get::<Option<String>,_>("processing_error"),"revision":r.get::<Option<i64>,_>("config_revision"),"created_at":r.get::<i64,_>("created_at")})).collect();
+    let rows=sqlx::query("SELECT id,source,event_type,processing_state,processing_error,processing_next_at,config_revision,created_at FROM events ORDER BY CASE processing_state WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,created_at DESC,id LIMIT 100").fetch_all(&a.pool).await?;
+    let items:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"state":r.get::<String,_>("processing_state"),"error":r.get::<Option<String>,_>("processing_error"),"next_at":r.get::<i64,_>("processing_next_at"),"revision":r.get::<Option<i64>,_>("config_revision"),"created_at":r.get::<i64,_>("created_at")})).collect();
     Ok((
         [("cache-control", "no-store")],
         Json(json!({"items":items})),
@@ -127,7 +150,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
     })?)
     .execute(&mut *tx)
     .await?;
-    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
+    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(error(StatusCode::CONFLICT, "event is not failed"));
     }
@@ -139,6 +162,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
         ));
     }
     tx.commit().await?;
+    a.inbox_wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"id":id,"state":"pending"})),

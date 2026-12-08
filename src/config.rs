@@ -18,18 +18,29 @@ pub struct Config {
     pub max_source_events: i64,
     #[serde(default = "default_destination_pending")]
     pub max_destination_pending: i64,
+    /// Overrides keyed by logical destination, including historical deliveries.
+    #[serde(default)]
+    pub destination_pending_limits: HashMap<String, i64>,
+    #[serde(default)]
+    pub destination_byte_limits: HashMap<String, i64>,
     #[serde(default = "default_free")]
     pub min_free_bytes: u64,
     #[serde(default)]
     pub allowed_private_targets: HashMap<String, Vec<std::net::IpAddr>>,
     pub max_events: i64,
     pub retention_days: i64,
+    /// Opt-in retention for terminal failures; absent means retain indefinitely.
+    pub failure_retention_days: Option<i64>,
+    #[serde(default = "default_http_concurrency")]
+    pub max_http_concurrency: usize,
     #[serde(default = "default_workers")]
     pub workers: usize,
     #[serde(default = "default_rate")]
     pub requests_per_minute: u32,
     #[serde(default = "default_bytes")]
     pub max_stored_bytes: i64,
+    #[serde(default = "default_physical_bytes")]
+    pub max_database_bytes: u64,
     #[serde(default)]
     pub allowed_source_secrets: Vec<String>,
     #[serde(default)]
@@ -79,6 +90,12 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping: Option<crate::engine::Mapping>,
 }
+fn default_physical_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_http_concurrency() -> usize {
+    16
+}
 fn default_source_events() -> i64 {
     1000
 }
@@ -114,6 +131,11 @@ impl Config {
             || !(1..=100000).contains(&c.max_pending)
             || !(1..=100000).contains(&c.max_events)
             || !(1..=365).contains(&c.retention_days)
+            || c.failure_retention_days
+                .is_some_and(|days| !(1..=365).contains(&days))
+            || !(1..=128).contains(&c.max_http_concurrency)
+            || !(16 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&c.max_database_bytes)
+            || c.max_database_bytes <= c.max_stored_bytes as u64
         {
             bail!("invalid resource limits");
         }
@@ -129,10 +151,35 @@ impl Config {
         {
             bail!("invalid resilience limits");
         }
+        for (name, limit) in &c.destination_pending_limits {
+            validate_name(name)?;
+            if !(1..=c.max_pending).contains(limit) {
+                bail!("invalid destination pending limit");
+            }
+        }
+        for (name, limit) in &c.destination_byte_limits {
+            validate_name(name)?;
+            if !(1024..=c.max_stored_bytes).contains(limit) {
+                bail!("invalid destination byte limit");
+            }
+        }
         secret(&c.admin_token_env)?;
         let policy = Policy::from_config(&c)?;
         policy.validate(&c.seed())?;
         Ok(c)
+    }
+    pub fn destination_pending_limit(&self, name: &str) -> i64 {
+        self.destination_pending_limits
+            .get(name)
+            .copied()
+            .unwrap_or(self.max_destination_pending)
+            .min(self.max_pending)
+    }
+    pub fn destination_byte_limit(&self, name: &str) -> i64 {
+        self.destination_byte_limits
+            .get(name)
+            .copied()
+            .unwrap_or(self.max_stored_bytes)
     }
     pub fn seed(&self) -> Integrations {
         Integrations {
@@ -259,6 +306,40 @@ impl Policy {
         }
         Ok(p)
     }
+    pub fn validate_destination(&self, name: &str, d: &Destination) -> Result<()> {
+        validate_name(name)?;
+        if d.url.len() > 2048 {
+            bail!("destination {name}: URL too long");
+        }
+        let u = parse_destination(&d.url)
+            .map_err(|_| anyhow::anyhow!("destination {name}: invalid URL"))?;
+        let o = u.origin().ascii_serialization();
+        if !self.destination_origins.contains(&o) {
+            bail!("destination {name}: origin not authorized");
+        }
+        if u.scheme() == "http" && d.allow_http != Some(true) {
+            bail!("destination {name}: HTTP requires explicit opt-in");
+        }
+        if !(1..=20).contains(&d.max_attempts) {
+            bail!("destination {name}: invalid max_attempts");
+        }
+        for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
+            if !self
+                .destination_credentials
+                .get(&o)
+                .is_some_and(|names| names.contains(env))
+            {
+                bail!("destination {name}: credential not authorized for origin");
+            }
+        }
+        if let Some(env) = &d.signing_env {
+            if d.bearer_env.as_ref() == Some(env) {
+                bail!("destination {name}: signing and bearer credentials must differ");
+            }
+            crate::protocol::signing_key(&secret(env)?)?;
+        }
+        Ok(())
+    }
     pub fn validate(&self, c: &Integrations) -> Result<()> {
         if c.sources.len() > 128 || c.destinations.len() > 128 || c.routes.len() > 512 {
             bail!("too many configured integrations");
@@ -270,37 +351,7 @@ impl Policy {
             }
         }
         for (name, d) in &c.destinations {
-            validate_name(name)?;
-            if d.url.len() > 2048 {
-                bail!("destination {name}: URL too long");
-            }
-            let u = parse_destination(&d.url)
-                .map_err(|_| anyhow::anyhow!("destination {name}: invalid URL"))?;
-            let o = u.origin().ascii_serialization();
-            if !self.destination_origins.contains(&o) {
-                bail!("destination {name}: origin not authorized");
-            }
-            if u.scheme() == "http" && d.allow_http != Some(true) {
-                bail!("destination {name}: HTTP requires explicit opt-in");
-            }
-            if !(1..=20).contains(&d.max_attempts) {
-                bail!("destination {name}: invalid max_attempts");
-            }
-            for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
-                if !self
-                    .destination_credentials
-                    .get(&o)
-                    .is_some_and(|names| names.contains(env))
-                {
-                    bail!("destination {name}: credential not authorized for origin");
-                }
-            }
-            if let Some(env) = &d.signing_env {
-                if d.bearer_env.as_ref() == Some(env) {
-                    bail!("destination {name}: signing and bearer credentials must differ");
-                }
-                crate::protocol::signing_key(&secret(env)?)?;
-            }
+            self.validate_destination(name, d)?;
         }
         for r in &c.routes {
             if !c.sources.contains_key(&r.source)

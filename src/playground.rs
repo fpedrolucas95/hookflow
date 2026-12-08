@@ -23,6 +23,13 @@ const MAX_BODY: usize = 65536;
 const MAX_META: usize = 8192;
 #[derive(Default)]
 pub struct Lab(Mutex<HashMap<String, Session>>);
+impl Lab {
+    pub fn expire(&self) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, s| s.expires > db::now());
+        }
+    }
+}
 struct Session {
     expires: i64,
     status: u16,

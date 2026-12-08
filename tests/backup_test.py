@@ -1,7 +1,7 @@
 import pathlib, tempfile, sqlite3, unittest, sys, stat
 from contextlib import closing
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'deploy'))
-from backup import copy_database
+from backup import copy_database, rotate_backups
 class Backup(unittest.TestCase):
  def test_wal_and_restore(self):
   with tempfile.TemporaryDirectory() as temp:
@@ -22,4 +22,12 @@ class Backup(unittest.TestCase):
    with closing(sqlite3.connect(source)) as db:db.execute('CREATE TABLE t(x)');db.commit()
    (root/'out-wal').touch()
    with self.assertRaises(FileExistsError):copy_database(source,destination)
+ def test_rotation_preserves_unrelated_files(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=pathlib.Path(temp)
+   for day in range(1,5): (root/f'hookflow-2026120{day}T000000Z.db').touch()
+   (root/'other.db').touch()
+   (root/'hookflow-20261205T000000Z.db').symlink_to(root/'other.db')
+   rotate_backups(root,2)
+   self.assertEqual(sorted(p.name for p in root.iterdir()),['hookflow-20261203T000000Z.db','hookflow-20261204T000000Z.db','hookflow-20261205T000000Z.db','other.db'])
 if __name__=='__main__':unittest.main()

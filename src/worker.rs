@@ -10,13 +10,13 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => Duration::from_millis(10),
-            Ok(false) => Duration::from_millis(500),
+            Ok(false) => Duration::from_secs(5),
             Err(e) => {
                 tracing::error!(error=%e,"worker database error");
                 Duration::from_secs(2)
             }
         };
-        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=stop.changed()=>{} }
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=a.delivery_wake.notified()=>{}, _=stop.changed()=>{} }
     }
 }
 pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
@@ -24,17 +24,38 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
         if *stop.borrow() {
             break;
         }
+        a.lab.expire();
         if let Err(e) = cleanup(&a).await {
             tracing::error!(error=%e,"cleanup failed");
         }
-        tokio::select! { _=tokio::time::sleep(Duration::from_secs(3600))=>{}, _=stop.changed()=>{} }
+        tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=stop.changed()=>{} }
     }
 }
 async fn cleanup(a: &App) -> anyhow::Result<()> {
     let cutoff = db::now() - a.cfg.retention_days * 86400;
     // Keep dead letters until replay; prune successful and unrouted events only.
     sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;
+    // Keep the newest 10,000 operational records; remove at most 500 per pass.
+    sqlx::query("DELETE FROM operational_audit WHERE id IN (SELECT id FROM operational_audit WHERE id < (SELECT id FROM operational_audit ORDER BY id DESC LIMIT 1 OFFSET 9999) ORDER BY id LIMIT 500)").execute(&a.pool).await?;
     sqlx::query("DELETE FROM config_revisions WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.config_revision=config_revisions.revision) AND revision!=(SELECT revision FROM integration_config WHERE singleton=1)").execute(&a.pool).await?;
+    if let Some(days) = a.cfg.failure_retention_days {
+        let failed_cutoff = db::now() - days * 86400;
+        sqlx::query("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE processing_state='failed' AND created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries WHERE event_id=events.id) LIMIT 500)").bind(failed_cutoff).execute(&a.pool).await?;
+        sqlx::query("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state='dead' AND updated_at<? LIMIT 500)").bind(failed_cutoff).execute(&a.pool).await?;
+    }
+    let current = a.integrations.read().await;
+    let names: Vec<_> = current.integrations.destinations.keys().collect();
+    let names = serde_json::to_string(&names)?;
+    for sql in [
+        "DELETE FROM destination_schedule WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination=destination_schedule.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))",
+        "DELETE FROM destination_control WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination=destination_control.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))",
+    ] {
+        sqlx::query(sql).bind(&names).execute(&a.pool).await?;
+    }
+    // Reclaim reusable WAL disk space; never VACUUM in the worker loop.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&a.pool)
+        .await?;
     Ok(())
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
@@ -76,7 +97,13 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let body: Vec<u8> = e.get("body");
     let started = std::time::Instant::now();
     let snapshot: Option<String> = r.get("destination_snapshot");
-    let (ok, retry, message, http_status, retry_after) = send(
+    let DeliveryOutcome {
+        ok,
+        retry,
+        message,
+        http_status,
+        retry_after,
+    } = send(
         a,
         DeliveryRequest {
             name: &dest,
@@ -128,6 +155,10 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
             .await?;
     }
     tx.commit().await?;
+    a.delivery_wake.notify_one();
+    if ok {
+        a.inbox_wake.notify_one();
+    }
     tracing::info!(delivery=%id,state,attempt,"delivery result");
     Ok(())
 }
@@ -141,10 +172,26 @@ struct DeliveryRequest<'a> {
     body: Vec<u8>,
 }
 
-async fn send(
-    a: &App,
-    delivery: DeliveryRequest<'_>,
-) -> (bool, bool, String, Option<i64>, Option<i64>) {
+struct DeliveryOutcome {
+    ok: bool,
+    retry: bool,
+    message: String,
+    http_status: Option<i64>,
+    retry_after: Option<i64>,
+}
+impl DeliveryOutcome {
+    fn failure(retry: bool, message: &str) -> Self {
+        Self {
+            ok: false,
+            retry,
+            message: message.into(),
+            http_status: None,
+            retry_after: None,
+        }
+    }
+}
+
+async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     let DeliveryRequest {
         name,
         snapshot,
@@ -155,43 +202,20 @@ async fn send(
         body,
     } = delivery;
     let Some(d) = snapshot.and_then(|s| serde_json::from_str::<config::Destination>(s).ok()) else {
-        return (
-            false,
-            false,
-            "missing destination snapshot".into(),
-            None,
-            None,
-        );
+        return DeliveryOutcome::failure(false, "missing destination snapshot");
     };
-    let policy_check = config::Integrations {
-        sources: Default::default(),
-        destinations: std::collections::HashMap::from([(name.to_owned(), d.clone())]),
-        routes: vec![],
-    };
-    if a.policy.validate(&policy_check).is_err() {
-        return (
-            false,
-            false,
-            "destination no longer authorized".into(),
-            None,
-            None,
-        );
+    if a.policy.validate_destination(name, &d).is_err() {
+        return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
     let client = match crate::egress::client(&a.cfg, &d.url).await {
         Ok(c) => c,
-        Err(e) => return (false, e.retry, e.message.into(), None, None),
+        Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
     let signature = if let Some(env) = &d.signing_env {
         match config::secret(env).and_then(|s| crate::protocol::signing_key(&s)) {
             Ok(key) => Some(crate::protocol::sign(&key, id, db::now(), &body)),
             Err(_) => {
-                return (
-                    false,
-                    false,
-                    "destination signing key unavailable".into(),
-                    None,
-                    None,
-                )
+                return DeliveryOutcome::failure(false, "destination signing key unavailable")
             }
         }
     } else {
@@ -215,15 +239,7 @@ async fn send(
     if let Some(env) = &d.bearer_env {
         match config::secret(env) {
             Ok(s) => request = request.bearer_auth(s),
-            Err(_) => {
-                return (
-                    false,
-                    false,
-                    "destination credential unavailable".into(),
-                    None,
-                    None,
-                )
-            }
+            Err(_) => return DeliveryOutcome::failure(false, "destination credential unavailable"),
         }
     }
     match request.send().await {
@@ -234,25 +250,21 @@ async fn send(
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| crate::protocol::retry_after(v, std::time::SystemTime::now()));
-            (
-                status.is_success(),
-                status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
-                format!("HTTP {}", status.as_u16()),
-                Some(i64::from(status.as_u16())),
+            DeliveryOutcome {
+                ok: status.is_success(),
+                retry: status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
+                message: format!("HTTP {}", status.as_u16()),
+                http_status: Some(i64::from(status.as_u16())),
                 retry_after,
-            )
+            }
         }
-        Err(e) => (
-            false,
+        Err(e) => DeliveryOutcome::failure(
             true,
             if e.is_timeout() {
                 "request timeout"
             } else {
                 "HTTP transport error"
-            }
-            .into(),
-            None,
-            None,
+            },
         ),
     }
 }
