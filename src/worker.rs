@@ -91,7 +91,13 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let body: Vec<u8> = e.get("body");
     let started = std::time::Instant::now();
     let snapshot: Option<String> = r.get("destination_snapshot");
-    let (ok, retry, message, http_status, retry_after) = send(
+    let DeliveryOutcome {
+        ok,
+        retry,
+        message,
+        http_status,
+        retry_after,
+    } = send(
         a,
         DeliveryRequest {
             name: &dest,
@@ -160,10 +166,26 @@ struct DeliveryRequest<'a> {
     body: Vec<u8>,
 }
 
-async fn send(
-    a: &App,
-    delivery: DeliveryRequest<'_>,
-) -> (bool, bool, String, Option<i64>, Option<i64>) {
+struct DeliveryOutcome {
+    ok: bool,
+    retry: bool,
+    message: String,
+    http_status: Option<i64>,
+    retry_after: Option<i64>,
+}
+impl DeliveryOutcome {
+    fn failure(retry: bool, message: &str) -> Self {
+        Self {
+            ok: false,
+            retry,
+            message: message.into(),
+            http_status: None,
+            retry_after: None,
+        }
+    }
+}
+
+async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     let DeliveryRequest {
         name,
         snapshot,
@@ -174,26 +196,14 @@ async fn send(
         body,
     } = delivery;
     let Some(d) = snapshot.and_then(|s| serde_json::from_str::<config::Destination>(s).ok()) else {
-        return (
-            false,
-            false,
-            "missing destination snapshot".into(),
-            None,
-            None,
-        );
+        return DeliveryOutcome::failure(false, "missing destination snapshot");
     };
     if a.policy.validate_destination(name, &d).is_err() {
-        return (
-            false,
-            false,
-            "destination no longer authorized".into(),
-            None,
-            None,
-        );
+        return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
     let client = match crate::egress::client(&a.cfg, &d.url).await {
         Ok(c) => c,
-        Err(e) => return (false, e.retry, e.message.into(), None, None),
+        Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
     let signature = if let Some(env) = &d.signing_env {
         match config::secret(env).and_then(|s| crate::protocol::signing_key(&s)) {
@@ -248,25 +258,21 @@ async fn send(
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| crate::protocol::retry_after(v, std::time::SystemTime::now()));
-            (
-                status.is_success(),
-                status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
-                format!("HTTP {}", status.as_u16()),
-                Some(i64::from(status.as_u16())),
+            DeliveryOutcome {
+                ok: status.is_success(),
+                retry: status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
+                message: format!("HTTP {}", status.as_u16()),
+                http_status: Some(i64::from(status.as_u16())),
                 retry_after,
-            )
+            }
         }
-        Err(e) => (
-            false,
+        Err(e) => DeliveryOutcome::failure(
             true,
             if e.is_timeout() {
                 "request timeout"
             } else {
                 "HTTP transport error"
-            }
-            .into(),
-            None,
-            None,
+            },
         ),
     }
 }
