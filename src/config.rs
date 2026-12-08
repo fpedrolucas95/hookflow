@@ -34,6 +34,8 @@ pub struct Config {
     pub requests_per_minute: u32,
     #[serde(default = "default_bytes")]
     pub max_stored_bytes: i64,
+    #[serde(default = "default_physical_bytes")]
+    pub max_database_bytes: u64,
     #[serde(default)]
     pub allowed_source_secrets: Vec<String>,
     #[serde(default)]
@@ -83,6 +85,9 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping: Option<crate::engine::Mapping>,
 }
+fn default_physical_bytes() -> u64 {
+    256 * 1024 * 1024
+}
 fn default_http_concurrency() -> usize {
     16
 }
@@ -123,6 +128,8 @@ impl Config {
             || !(1..=365).contains(&c.retention_days)
             || c.failure_retention_days.is_some_and(|days| !(1..=365).contains(&days))
             || !(1..=128).contains(&c.max_http_concurrency)
+            || !(16 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&c.max_database_bytes)
+            || c.max_database_bytes <= c.max_stored_bytes as u64
         {
             bail!("invalid resource limits");
         }
