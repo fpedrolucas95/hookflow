@@ -37,9 +37,11 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         anyhow::bail!("database schema is newer than this HookFlow binary");
     }
     if version == 0 {
-        let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-            .fetch_one(&mut *tx)
-            .await?;
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         if existing != 0 {
             anyhow::bail!("unversioned database; RC3 requires a new database path");
         }
