@@ -80,12 +80,22 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             .fetch_one(&mut *tx)
             .await?;
         let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64 + snapshot.len() as i64;
+        if charge > a.cfg.destination_byte_limit(target) {
+            sqlx::query("UPDATE events SET processing_state='failed',processing_error='single delivery exceeds destination byte limit' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
         if n >= a.cfg.destination_pending_limit(target)
             || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(target)
         {
             destination_full = true;
             break;
         }
+    }
+    if targets.len() as i64 > a.cfg.max_pending || extra > a.cfg.max_stored_bytes {
+        sqlx::query("UPDATE events SET processing_state='failed',processing_error='fan-out exceeds configured capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(true);
     }
     if destination_full
         || !crate::resilience::storage_admits(a)
