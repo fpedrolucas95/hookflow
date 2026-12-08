@@ -22,7 +22,7 @@ Use a fresh database path in hookflow.toml. Open http://127.0.0.1:8080 and enter
 - Durable inbox, deduplication within retained history, revisioned routing, JSON Pointer filters and mapping, transactional fan-out.
 - At-least-once delivery, retry/backoff, circuit breaker, pause/resume, DLQ, redelivery, immutable destination snapshots.
 - Capacity-blocked events stay pending, retain their configuration revision and become eligible again after 30 seconds. Permanent mapping failures require manual reprocessing. A blocked fan-out is atomic, not partially delivered.
-- Successful and unrouted events are eligible for retention cleanup; dead deliveries and permanently failed events are not automatically discarded.
+- Successful and unrouted events are eligible for retention cleanup. Dead deliveries and permanently failed events are retained by default; `failure_retention_days` opts in to bounded deletion of terminal failures.
 - Maintenance runs approximately every minute, removes up to 500 eligible events and prunes up to 500 old operational audit records toward a target of 10,000. These are not hard physical disk limits.
 - Playground: temporary capture URLs, 8 sessions, 30 captures/session, 64 KiB bodies, estimated 4 MiB stored data, 60 requests/min/session, one-hour TTL with active cleanup. Raw query and body may contain sensitive data; use synthetic data only.
 - Egress policy, origin-bound secrets, IPv4 DNS pinning, no redirects or proxies. Keep administration private behind a trusted reverse proxy. TLS termination is external.
@@ -42,8 +42,9 @@ Install cargo-audit and cargo-machete separately. Python 3.11+ and Node.js are r
 
 ## Operational limitations
 
-- Logical payload quotas do not bound all SQLite/WAL bytes. Dead deliveries and permanently failed events can exhaust quotas; operator intervention is still required.
-- Scheduler still polls SQLite; client reuse, global HTTP concurrency limits, UI browser tests, backup rotation and alerting remain pending.
+- `max_database_bytes` (256 MiB by default) is a physical admission threshold for database + WAL + SHM, not a strict filesystem quota. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
+- Scheduler wakes on internal notifications and falls back to polling after five seconds when idle. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
+- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Client reuse, browser tests, alerting, stronger destination isolation and hardware benchmarks remain pending.
 - Backup and restore scripts are in deploy/. Never restore over a live database or run two copies of pending deliveries unintentionally.
 - Do not expose the administrative API or Playground publicly without access controls and request limits.
 
