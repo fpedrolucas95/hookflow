@@ -70,6 +70,7 @@ pub async fn control(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    a.delivery_wake.notify_one();
     Ok(Json(json!({"destination":name,"paused":c.paused})).into_response())
 }
 pub async fn discard(State(a): State<App>, Path(id): Path<String>, h: HeaderMap) -> ApiResult {
@@ -89,6 +90,7 @@ pub async fn discard(State(a): State<App>, Path(id): Path<String>, h: HeaderMap)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    a.inbox_wake.notify_one();
     Ok(Json(json!({"id":id,"discarded":true})).into_response())
 }
 
