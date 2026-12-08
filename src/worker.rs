@@ -27,13 +27,15 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
         if let Err(e) = cleanup(&a).await {
             tracing::error!(error=%e,"cleanup failed");
         }
-        tokio::select! { _=tokio::time::sleep(Duration::from_secs(3600))=>{}, _=stop.changed()=>{} }
+        tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=stop.changed()=>{} }
     }
 }
 async fn cleanup(a: &App) -> anyhow::Result<()> {
     let cutoff = db::now() - a.cfg.retention_days * 86400;
     // Keep dead letters until replay; prune successful and unrouted events only.
     sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;
+    // Keep the newest 10,000 operational records; remove at most 500 per pass.
+    sqlx::query("DELETE FROM operational_audit WHERE id IN (SELECT id FROM operational_audit WHERE id < (SELECT id FROM operational_audit ORDER BY id DESC LIMIT 1 OFFSET 9999) ORDER BY id LIMIT 500)").execute(&a.pool).await?;
     sqlx::query("DELETE FROM config_revisions WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.config_revision=config_revisions.revision) AND revision!=(SELECT revision FROM integration_config WHERE singleton=1)").execute(&a.pool).await?;
     Ok(())
 }
