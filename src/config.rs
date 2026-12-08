@@ -24,6 +24,10 @@ pub struct Config {
     pub allowed_private_targets: HashMap<String, Vec<std::net::IpAddr>>,
     pub max_events: i64,
     pub retention_days: i64,
+    /// Opt-in retention for terminal failures; absent means retain indefinitely.
+    pub failure_retention_days: Option<i64>,
+    #[serde(default = "default_http_concurrency")]
+    pub max_http_concurrency: usize,
     #[serde(default = "default_workers")]
     pub workers: usize,
     #[serde(default = "default_rate")]
@@ -79,6 +83,9 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping: Option<crate::engine::Mapping>,
 }
+fn default_http_concurrency() -> usize {
+    16
+}
 fn default_source_events() -> i64 {
     1000
 }
@@ -114,6 +121,8 @@ impl Config {
             || !(1..=100000).contains(&c.max_pending)
             || !(1..=100000).contains(&c.max_events)
             || !(1..=365).contains(&c.retention_days)
+            || c.failure_retention_days.is_some_and(|days| !(1..=365).contains(&days))
+            || !(1..=128).contains(&c.max_http_concurrency)
         {
             bail!("invalid resource limits");
         }
