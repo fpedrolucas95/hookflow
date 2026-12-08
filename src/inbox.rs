@@ -79,8 +79,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             .bind(target)
             .fetch_one(&mut *tx)
             .await?;
-        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64
-            + snapshot.len() as i64;
+        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64 + snapshot.len() as i64;
         if n >= a.cfg.destination_pending_limit(target)
             || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(target)
         {
