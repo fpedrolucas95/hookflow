@@ -19,13 +19,13 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => 10,
-            Ok(false) => 500,
+            Ok(false) => 5000,
             Err(e) => {
                 tracing::error!(error=%e,"inbox processing error");
                 2000
             }
         };
-        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=stop.changed()=>{}}
+        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=a.inbox_wake.notified()=>{},_=stop.changed()=>{}}
     }
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
@@ -99,6 +99,8 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         }
     }
     tx.commit().await?;
+    a.delivery_wake.notify_waiters();
+    a.delivery_wake.notify_one();
     Ok(true)
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
@@ -139,6 +141,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
         ));
     }
     tx.commit().await?;
+    a.inbox_wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"id":id,"state":"pending"})),
