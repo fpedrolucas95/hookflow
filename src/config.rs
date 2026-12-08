@@ -259,6 +259,40 @@ impl Policy {
         }
         Ok(p)
     }
+    pub fn validate_destination(&self, name: &str, d: &Destination) -> Result<()> {
+        validate_name(name)?;
+        if d.url.len() > 2048 {
+            bail!("destination {name}: URL too long");
+        }
+        let u = parse_destination(&d.url)
+            .map_err(|_| anyhow::anyhow!("destination {name}: invalid URL"))?;
+        let o = u.origin().ascii_serialization();
+        if !self.destination_origins.contains(&o) {
+            bail!("destination {name}: origin not authorized");
+        }
+        if u.scheme() == "http" && d.allow_http != Some(true) {
+            bail!("destination {name}: HTTP requires explicit opt-in");
+        }
+        if !(1..=20).contains(&d.max_attempts) {
+            bail!("destination {name}: invalid max_attempts");
+        }
+        for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
+            if !self
+                .destination_credentials
+                .get(&o)
+                .is_some_and(|names| names.contains(env))
+            {
+                bail!("destination {name}: credential not authorized for origin");
+            }
+        }
+        if let Some(env) = &d.signing_env {
+            if d.bearer_env.as_ref() == Some(env) {
+                bail!("destination {name}: signing and bearer credentials must differ");
+            }
+            crate::protocol::signing_key(&secret(env)?)?;
+        }
+        Ok(())
+    }
     pub fn validate(&self, c: &Integrations) -> Result<()> {
         if c.sources.len() > 128 || c.destinations.len() > 128 || c.routes.len() > 512 {
             bail!("too many configured integrations");
@@ -270,37 +304,7 @@ impl Policy {
             }
         }
         for (name, d) in &c.destinations {
-            validate_name(name)?;
-            if d.url.len() > 2048 {
-                bail!("destination {name}: URL too long");
-            }
-            let u = parse_destination(&d.url)
-                .map_err(|_| anyhow::anyhow!("destination {name}: invalid URL"))?;
-            let o = u.origin().ascii_serialization();
-            if !self.destination_origins.contains(&o) {
-                bail!("destination {name}: origin not authorized");
-            }
-            if u.scheme() == "http" && d.allow_http != Some(true) {
-                bail!("destination {name}: HTTP requires explicit opt-in");
-            }
-            if !(1..=20).contains(&d.max_attempts) {
-                bail!("destination {name}: invalid max_attempts");
-            }
-            for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
-                if !self
-                    .destination_credentials
-                    .get(&o)
-                    .is_some_and(|names| names.contains(env))
-                {
-                    bail!("destination {name}: credential not authorized for origin");
-                }
-            }
-            if let Some(env) = &d.signing_env {
-                if d.bearer_env.as_ref() == Some(env) {
-                    bail!("destination {name}: signing and bearer credentials must differ");
-                }
-                crate::protocol::signing_key(&secret(env)?)?;
-            }
+            self.validate_destination(name, d)?;
         }
         for r in &c.routes {
             if !c.sources.contains_key(&r.source)
