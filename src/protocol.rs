@@ -99,6 +99,7 @@ pub async fn redeliver(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    a.delivery_wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"id":id,"parent_delivery_id":parent,"state":"pending"})),
