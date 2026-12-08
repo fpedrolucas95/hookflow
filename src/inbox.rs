@@ -12,6 +12,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 pub const STORED_BYTES:&str="SELECT (SELECT coalesce(sum(length(body)),0) FROM events)+(SELECT coalesce(sum(length(body)),0) FROM delivery_payloads)+(SELECT coalesce(sum(length(body)),0) FROM config_revisions)+(SELECT coalesce(sum(length(destination_snapshot)),0) FROM deliveries)";
+// Charge each destination for its complete outbound payload, even when the original
+// bytes are shared. Include retained deliveries so completed history is bounded too.
+pub const DESTINATION_BYTES: &str = "SELECT coalesce(sum(length(coalesce(p.body,e.body))+coalesce(length(d.destination_snapshot),0)),0) FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN delivery_payloads p ON p.delivery_id=d.id WHERE d.destination=?";
+
 pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
     loop {
         if *stop.borrow() {
@@ -69,9 +73,17 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             .await?;
     let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
     let mut destination_full = false;
-    for (target, _, _, _) in &targets {
+    for (target, mapped, _, snapshot) in &targets {
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=? AND state IN ('pending','running','dead')").bind(target).fetch_one(&mut *tx).await?;
-        if n >= a.cfg.max_destination_pending {
+        let bytes: i64 = sqlx::query_scalar(DESTINATION_BYTES)
+            .bind(target)
+            .fetch_one(&mut *tx)
+            .await?;
+        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64
+            + snapshot.len() as i64;
+        if n >= a.cfg.destination_pending_limit(target)
+            || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(target)
+        {
             destination_full = true;
             break;
         }
