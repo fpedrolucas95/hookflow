@@ -16,9 +16,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .max_connections(4)
         .connect_with(options)
         .await?;
-    sqlx::raw_sql(include_str!("../schema.sql"))
-        .execute(&pool)
-        .await?;
+    migrate(&pool).await?;
     // Exclusive process lock is acquired before opening the DB.
     sqlx::query("UPDATE deliveries SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END, next_at=0, lease_token=NULL, lease_until=NULL, last_error='interrupted delivery; outcome unknown' WHERE state='running'").execute(&pool).await?;
     Ok(pool)
@@ -28,4 +26,27 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+async fn migrate(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version > 1 {
+        anyhow::bail!("database schema is newer than this HookFlow binary");
+    }
+    if version == 0 {
+        sqlx::raw_sql(include_str!("../schema.sql"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/0001_rc3.sql"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
