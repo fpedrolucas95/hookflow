@@ -24,6 +24,7 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
         if *stop.borrow() {
             break;
         }
+        a.lab.expire();
         if let Err(e) = cleanup(&a).await {
             tracing::error!(error=%e,"cleanup failed");
         }
