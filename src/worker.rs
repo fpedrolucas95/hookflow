@@ -46,9 +46,11 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
     let current = a.integrations.read().await;
     let names: Vec<_> = current.integrations.destinations.keys().collect();
     let names = serde_json::to_string(&names)?;
-    for table in ["destination_schedule", "destination_control"] {
-        let sql = format!("DELETE FROM {table} WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination={table}.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))");
-        sqlx::query(&sql).bind(&names).execute(&a.pool).await?;
+    for sql in [
+        "DELETE FROM destination_schedule WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination=destination_schedule.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))",
+        "DELETE FROM destination_control WHERE destination NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE destination=destination_control.destination) AND NOT EXISTS(SELECT 1 FROM events WHERE processing_state IN ('pending','failed'))",
+    ] {
+        sqlx::query(sql).bind(&names).execute(&a.pool).await?;
     }
     // Reclaim reusable WAL disk space; never VACUUM in the worker loop.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
