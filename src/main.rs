@@ -117,7 +117,7 @@ async fn ingress(
             StatusCode::BAD_REQUEST,
             "missing or invalid event type",
         ))?;
-    if !resilience::disk_ok(&a) {
+    if !resilience::storage_admits(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -160,7 +160,7 @@ async fn ingress(
         }
         return Ok((StatusCode::OK, Json(json!({"id":old_id,"duplicate":true}))).into_response());
     }
-    if !resilience::disk_ok(&a) {
+    if !resilience::storage_admits(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
