@@ -10,7 +10,7 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => Duration::from_millis(10),
-            Ok(false) => Duration::from_secs(5),
+            Ok(false) => next_wait(&a).await.unwrap_or(Duration::from_secs(5)),
             Err(e) => {
                 tracing::error!(error=%e,"worker database error");
                 Duration::from_secs(2)
@@ -57,6 +57,12 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
         .execute(&a.pool)
         .await?;
     Ok(())
+}
+// The next due time includes retry deadlines, circuit reopening and expired leases.
+async fn next_wait(a: &App) -> anyhow::Result<Duration> {
+    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT max(d.next_at,coalesce(c.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
+    let seconds = due.map_or(30, |at| (at - db::now()).clamp(1, 30));
+    Ok(Duration::from_secs(seconds as u64))
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
     let now = db::now();
