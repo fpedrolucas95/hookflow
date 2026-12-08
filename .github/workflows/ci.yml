@@ -1,5 +1,7 @@
 name: Release candidate validation
 on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
@@ -10,12 +12,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Bootstrap only: commit this lockfile before tagging a release.
-      - run: test -f Cargo.lock || cargo generate-lockfile
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: test -f Cargo.lock
+      - run: cargo fmt --all -- --check
+      - run: cargo check --all-targets --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - run: bash tests/validate.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: hookflow-rc1-${{ runner.arch }}
+          name: hookflow-${{ github.sha }}-${{ runner.arch }}
           path: |
             target/release/hookflow
             Cargo.lock
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - run: cargo install cargo-machete --locked --version 0.10.1
+      - run: cargo audit --deny warnings
+      - run: cargo machete
