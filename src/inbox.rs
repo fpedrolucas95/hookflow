@@ -29,7 +29,7 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
     }
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
-    let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' ORDER BY e.created_at,e.id LIMIT 1").fetch_optional(&a.pool).await? else{return Ok(false)};
+    let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' AND e.processing_next_at<=? ORDER BY e.created_at,e.id LIMIT 1").bind(db::now()).fetch_optional(&a.pool).await? else{return Ok(false)};
     let id: String = r.get("id");
     let source: String = r.get("source");
     let kind: String = r.get("event_type");
@@ -40,7 +40,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
     let plan = engine::plan(&cfg, &source, &kind, &payload, a.cfg.max_payload_bytes);
     let mut tx = a.pool.begin().await?;
     // First statement acquires writer lock and fences concurrent admin changes.
-    let changed=sqlx::query("UPDATE events SET processing_state='processed',processing_error=NULL WHERE id=? AND processing_state='pending'").bind(&id).execute(&mut *tx).await?.rows_affected();
+    let changed=sqlx::query("UPDATE events SET processing_state='processed',processing_error=NULL,processing_next_at=0 WHERE id=? AND processing_state='pending'").bind(&id).execute(&mut *tx).await?.rows_affected();
     if changed == 0 {
         return Ok(true);
     }
@@ -81,8 +81,8 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         || stored + extra > a.cfg.max_stored_bytes
         || pending + targets.len() as i64 > a.cfg.max_pending
     {
-        // Explicit recoverable failure rather than head-of-line blocking the inbox.
-        sqlx::query("UPDATE events SET processing_state='failed',processing_error='delivery capacity exceeded; reprocess after freeing capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+        // Keep the original revision and defer without blocking other eligible events.
+        sqlx::query("UPDATE events SET processing_state='pending',processing_error='waiting for delivery capacity',processing_next_at=? WHERE id=?").bind(db::now()+30).bind(&id).execute(&mut *tx).await?;
         tx.commit().await?;
         return Ok(true);
     }
@@ -127,7 +127,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
     })?)
     .execute(&mut *tx)
     .await?;
-    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
+    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(error(StatusCode::CONFLICT, "event is not failed"));
     }
