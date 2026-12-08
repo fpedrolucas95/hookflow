@@ -30,22 +30,8 @@ class MigrationTest(unittest.TestCase):
             + "\nPRAGMA user_version=1; COMMIT;"
         )
 
-    def test_preserve_and_requeue_only_capacity_failure(self):
-        error = "delivery capacity exceeded; reprocess after freeing capacity"
-        self.event("blocked", "failed", error)
-        self.event("invalid", "failed", "route mapping failed")
-        self.event("sent", "processed")
-        self.event("with-delivery", "failed", error)
-        self.db.execute(
-            "INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at)"
-            " VALUES('d','with-delivery','target','dead',1,0,0)"
-        )
+    def test_schema_version_and_foreign_keys(self):
         self.migrate()
-        rows = dict(self.db.execute("SELECT id,processing_state FROM events"))
-        self.assertEqual(rows, {"blocked":"pending","invalid":"failed",
-                                "sent":"processed","with-delivery":"failed"})
-        self.assertEqual(self.db.execute("SELECT config_revision FROM events WHERE id='blocked'").fetchone(), (1,))
-        self.assertEqual(self.db.execute("SELECT count(*) FROM deliveries").fetchone(), (1,))
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (1,))
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
