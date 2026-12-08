@@ -1,0 +1,147 @@
+//! Durable ingress is independent of routing. A single processor owns fan-out.
+use crate::{admin, config, db, engine, error, ApiResult, App};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::time::Duration;
+use tokio::sync::watch;
+use uuid::Uuid;
+pub const STORED_BYTES:&str="SELECT (SELECT coalesce(sum(length(body)),0) FROM events)+(SELECT coalesce(sum(length(body)),0) FROM delivery_payloads)+(SELECT coalesce(sum(length(body)),0) FROM config_revisions)+(SELECT coalesce(sum(length(destination_snapshot)),0) FROM deliveries)";
+pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let delay = match process(&a).await {
+            Ok(true) => 10,
+            Ok(false) => 500,
+            Err(e) => {
+                tracing::error!(error=%e,"inbox processing error");
+                2000
+            }
+        };
+        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=stop.changed()=>{}}
+    }
+}
+async fn process(a: &App) -> anyhow::Result<bool> {
+    let Some(r)=sqlx::query("SELECT e.id,e.source,e.event_type,e.body,e.config_revision,c.body AS config FROM events e JOIN config_revisions c ON c.revision=e.config_revision WHERE e.processing_state='pending' ORDER BY e.created_at,e.id LIMIT 1").fetch_optional(&a.pool).await? else{return Ok(false)};
+    let id: String = r.get("id");
+    let source: String = r.get("source");
+    let kind: String = r.get("event_type");
+    let body: Vec<u8> = r.get("body");
+    let cfg: config::Integrations = serde_json::from_str(&r.get::<String, _>("config"))?;
+    let revision: i64 = r.get("config_revision");
+    let payload: Value = serde_json::from_slice(&body)?;
+    let plan = engine::plan(&cfg, &source, &kind, &payload, a.cfg.max_payload_bytes);
+    let mut tx = a.pool.begin().await?;
+    // First statement acquires writer lock and fences concurrent admin changes.
+    let changed=sqlx::query("UPDATE events SET processing_state='processed',processing_error=NULL WHERE id=? AND processing_state='pending'").bind(&id).execute(&mut *tx).await?.rows_affected();
+    if changed == 0 {
+        return Ok(true);
+    }
+    let plan = match plan {
+        Ok(p) => p,
+        Err(_) => {
+            sqlx::query("UPDATE events SET processing_state='failed',processing_error='route mapping failed or conflicting outputs' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+    };
+    let mut targets = Vec::new();
+    let mut extra = 0i64;
+    for (target, mapped) in plan {
+        let d = cfg
+            .destinations
+            .get(&target)
+            .ok_or_else(|| anyhow::anyhow!("missing snapshot destination"))?;
+        let snapshot = serde_json::to_string(d)?;
+        extra += snapshot.len() as i64 + mapped.as_ref().map_or(0, |b| b.len() as i64);
+        targets.push((target, mapped, d.max_attempts, snapshot));
+    }
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE state IN ('pending','running')")
+            .fetch_one(&mut *tx)
+            .await?;
+    let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
+    let mut destination_full = false;
+    for (target, _, _, _) in &targets {
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=? AND state IN ('pending','running','dead')").bind(target).fetch_one(&mut *tx).await?;
+        if n >= a.cfg.max_destination_pending {
+            destination_full = true;
+            break;
+        }
+    }
+    if destination_full
+        || !crate::resilience::disk_ok(a)
+        || stored + extra > a.cfg.max_stored_bytes
+        || pending + targets.len() as i64 > a.cfg.max_pending
+    {
+        // Explicit recoverable failure rather than head-of-line blocking the inbox.
+        sqlx::query("UPDATE events SET processing_state='failed',processing_error='delivery capacity exceeded; reprocess after freeing capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
+    let now = db::now();
+    for (target, mapped, max, snapshot) in targets {
+        let did = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,config_revision_snapshot) VALUES(?,?,?,'pending',?,?,?,?,?)").bind(&did).bind(&id).bind(target).bind(i64::from(max)).bind(now).bind(now).bind(snapshot).bind(revision).execute(&mut *tx).await?;
+        if let Some(b) = mapped {
+            sqlx::query("INSERT INTO delivery_payloads(delivery_id,body) VALUES(?,?)")
+                .bind(&did)
+                .bind(b)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
+    admin(&a, &h)?;
+    let rows=sqlx::query("SELECT id,source,event_type,processing_state,processing_error,config_revision,created_at FROM events ORDER BY CASE processing_state WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,created_at DESC,id LIMIT 100").fetch_all(&a.pool).await?;
+    let items:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"state":r.get::<String,_>("processing_state"),"error":r.get::<Option<String>,_>("processing_error"),"revision":r.get::<Option<i64>,_>("config_revision"),"created_at":r.get::<i64,_>("created_at")})).collect();
+    Ok((
+        [("cache-control", "no-store")],
+        Json(json!({"items":items})),
+    )
+        .into_response())
+}
+pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMap) -> ApiResult {
+    admin(&a, &h)?;
+    let snapshot = a.integrations.read().await;
+    let mut tx = a.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO config_revisions(revision,body) VALUES(?,?) ON CONFLICT(revision) DO NOTHING",
+    )
+    .bind(snapshot.revision)
+    .bind(serde_json::to_string(&snapshot.integrations).map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "configuration serialization failed",
+        )
+    })?)
+    .execute(&mut *tx)
+    .await?;
+    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
+    if n == 0 {
+        return Err(error(StatusCode::CONFLICT, "event is not failed"));
+    }
+    let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
+    if stored > a.cfg.max_stored_bytes {
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "event capacity exceeded",
+        ));
+    }
+    tx.commit().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"id":id,"state":"pending"})),
+    )
+        .into_response())
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=HookFlow external SQLite backup
+
+[Service]
+Type=oneshot
+User=hookflow
+Group=hookflow
+EnvironmentFile=/etc/hookflow/backup.env
+ExecStart=/usr/local/lib/hookflow/backup-scheduled.sh
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+UMask=0077

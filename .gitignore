@@ -1,0 +1,23 @@
+/target/
+*.db
+*.db-*
+*.db.lock
+hookflow.toml
+*.env
+__pycache__/
+
+# Local configuration
+hookflow.toml
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Local backups
+*.bak
+assets-old/
+assets-before-playground/

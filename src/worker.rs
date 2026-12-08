@@ -1,0 +1,267 @@
+use crate::{config, db, App};
+use sqlx::Row;
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let delay = match process(&a).await {
+            Ok(true) => Duration::from_millis(10),
+            Ok(false) => Duration::from_millis(500),
+            Err(e) => {
+                tracing::error!(error=%e,"worker database error");
+                Duration::from_secs(2)
+            }
+        };
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=stop.changed()=>{} }
+    }
+}
+pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        if let Err(e) = cleanup(&a).await {
+            tracing::error!(error=%e,"cleanup failed");
+        }
+        tokio::select! { _=tokio::time::sleep(Duration::from_secs(3600))=>{}, _=stop.changed()=>{} }
+    }
+}
+async fn cleanup(a: &App) -> anyhow::Result<()> {
+    let cutoff = db::now() - a.cfg.retention_days * 86400;
+    // Keep dead letters until replay; prune successful and unrouted events only.
+    sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;
+    sqlx::query("DELETE FROM config_revisions WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.config_revision=config_revisions.revision) AND revision!=(SELECT revision FROM integration_config WHERE singleton=1)").execute(&a.pool).await?;
+    Ok(())
+}
+async fn process(a: &App) -> anyhow::Result<bool> {
+    let now = db::now();
+    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND (c.paused=1 OR c.open_until>?1)) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
+    if available == 0 {
+        return Ok(false);
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut tx = a.pool.begin().await?;
+    sqlx::query(include_str!("../sql/recover.sql"))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(include_str!("../sql/claim.sql"))
+        .bind(now)
+        .bind(&token)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(r) = &row {
+        let dest: String = r.get("destination");
+        sqlx::query("INSERT INTO destination_schedule(destination,last_claim) VALUES(?,(SELECT coalesce(max(last_claim),0)+1 FROM destination_schedule)) ON CONFLICT(destination) DO UPDATE SET last_claim=excluded.last_claim").bind(dest).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    let Some(r) = row else { return Ok(false) };
+    let id: String = r.get("id");
+    // Failed finalization leaves an expiring lease, never an unbounded recovery loop.
+    finish(a, &r, &id).await?;
+    Ok(true)
+}
+async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Result<()> {
+    let event_id: String = r.get("event_id");
+    let dest: String = r.get("destination");
+    let attempts: i64 = r.get("attempts");
+    let max: i64 = r.get("max_attempts");
+    let e=sqlx::query("SELECT e.source,e.event_type,coalesce(p.body,e.body) AS body FROM events e LEFT JOIN delivery_payloads p ON p.delivery_id=? WHERE e.id=?").bind(id).bind(&event_id).fetch_one(&a.pool).await?;
+    let source: String = e.get("source");
+    let kind: String = e.get("event_type");
+    let body: Vec<u8> = e.get("body");
+    let started = std::time::Instant::now();
+    let snapshot: Option<String> = r.get("destination_snapshot");
+    let (ok, retry, message, http_status, retry_after) = send(
+        a,
+        &dest,
+        snapshot.as_deref(),
+        id,
+        &event_id,
+        &source,
+        &kind,
+        body,
+    )
+    .await;
+    let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let attempt = attempts;
+    let now = db::now();
+    let state = if ok {
+        "delivered"
+    } else if retry && attempt < max {
+        "pending"
+    } else {
+        "dead"
+    };
+    let delay = retry_delay(attempt, retry_after);
+    let token: String = r.get("lease_token");
+    let mut tx = a.pool.begin().await?;
+    let n = sqlx::query(include_str!("../sql/finish.sql"))
+        .bind(state)
+        .bind(now + delay)
+        .bind(if ok { None } else { Some(message.as_str()) })
+        .bind(now)
+        .bind(id)
+        .bind(token)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        tracing::warn!(delivery=%id,"expired or superseded lease; outcome unknown");
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome,success,duration_ms,http_status) VALUES(?,?,?,?,?,?,?)").bind(id).bind(attempt).bind(now).bind(&message).bind(ok).bind(duration_ms).bind(http_status).execute(&mut *tx).await?;
+    if ok || !retry {
+        sqlx::query("INSERT INTO destination_control(destination,failures,open_until) VALUES(?,0,0) ON CONFLICT(destination) DO UPDATE SET failures=0,open_until=0").bind(&dest).execute(&mut *tx).await?;
+    } else {
+        sqlx::query(include_str!("../sql/circuit_failure.sql"))
+            .bind(&dest)
+            .bind(now)
+            .bind(retry_after.unwrap_or(0).clamp(0, 86400))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(delivery=%id,state,attempt,"delivery result");
+    Ok(())
+}
+async fn send(
+    a: &App,
+    name: &str,
+    snapshot: Option<&str>,
+    id: &str,
+    event_id: &str,
+    source: &str,
+    kind: &str,
+    body: Vec<u8>,
+) -> (bool, bool, String, Option<i64>, Option<i64>) {
+    let Some(d) = snapshot.and_then(|s| serde_json::from_str::<config::Destination>(s).ok()) else {
+        return (
+            false,
+            false,
+            "missing destination snapshot".into(),
+            None,
+            None,
+        );
+    };
+    let policy_check = config::Integrations {
+        sources: Default::default(),
+        destinations: std::collections::HashMap::from([(name.to_owned(), d.clone())]),
+        routes: vec![],
+    };
+    if a.policy.validate(&policy_check).is_err() {
+        return (
+            false,
+            false,
+            "destination no longer authorized".into(),
+            None,
+            None,
+        );
+    }
+    let client = match crate::egress::client(&a.cfg, &d.url).await {
+        Ok(c) => c,
+        Err(e) => return (false, e.retry, e.message.into(), None, None),
+    };
+    let signature = if let Some(env) = &d.signing_env {
+        match config::secret(env).and_then(|s| crate::protocol::signing_key(&s)) {
+            Ok(key) => Some(crate::protocol::sign(&key, id, db::now(), &body)),
+            Err(_) => {
+                return (
+                    false,
+                    false,
+                    "destination signing key unavailable".into(),
+                    None,
+                    None,
+                )
+            }
+        }
+    } else {
+        None
+    };
+    let mut request = client
+        .post(&d.url)
+        .header("content-type", "application/json")
+        .header("x-hookflow-delivery-id", id)
+        .header("x-hookflow-event-id", event_id)
+        .header("x-hookflow-source", source)
+        .header("x-hookflow-event-type", kind)
+        .header("idempotency-key", id)
+        .body(body);
+    if let Some((timestamp, signature)) = signature {
+        request = request
+            .header("webhook-id", id)
+            .header("webhook-timestamp", timestamp.to_string())
+            .header("webhook-signature", signature);
+    }
+    if let Some(env) = &d.bearer_env {
+        match config::secret(env) {
+            Ok(s) => request = request.bearer_auth(s),
+            Err(_) => {
+                return (
+                    false,
+                    false,
+                    "destination credential unavailable".into(),
+                    None,
+                    None,
+                )
+            }
+        }
+    }
+    match request.send().await {
+        Ok(r) => {
+            let status = r.status();
+            let retry_after = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| crate::protocol::retry_after(v, std::time::SystemTime::now()));
+            (
+                status.is_success(),
+                status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
+                format!("HTTP {}", status.as_u16()),
+                Some(i64::from(status.as_u16())),
+                retry_after,
+            )
+        }
+        Err(e) => (
+            false,
+            true,
+            if e.is_timeout() {
+                "request timeout"
+            } else {
+                "HTTP transport error"
+            }
+            .into(),
+            None,
+            None,
+        ),
+    }
+}
+
+fn retry_delay(attempt: i64, retry_after: Option<i64>) -> i64 {
+    let base = match attempt {
+        1 => 10,
+        2 => 60,
+        3 => 300,
+        4 => 900,
+        5 => 3600,
+        6 => 14400,
+        _ => 28800,
+    };
+    let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (base / 5) / 255;
+    (base + jitter).max(retry_after.unwrap_or(0).min(86400))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retry_floor() {
+        assert!(retry_delay(1, None) >= 10);
+        assert!(retry_delay(2, Some(120)) >= 120);
+        assert!(retry_delay(7, None) >= 28800);
+    }
+}

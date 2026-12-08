@@ -1,0 +1,401 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub database: PathBuf,
+    pub admin_token_env: String,
+    pub max_payload_bytes: usize,
+    pub max_pending: i64,
+    #[serde(default = "default_source_events")]
+    pub max_source_events: i64,
+    #[serde(default = "default_destination_pending")]
+    pub max_destination_pending: i64,
+    #[serde(default = "default_free")]
+    pub min_free_bytes: u64,
+    #[serde(default)]
+    pub allowed_private_targets: HashMap<String, Vec<std::net::IpAddr>>,
+    pub max_events: i64,
+    pub retention_days: i64,
+    #[serde(default = "default_workers")]
+    pub workers: usize,
+    #[serde(default = "default_rate")]
+    pub requests_per_minute: u32,
+    #[serde(default = "default_bytes")]
+    pub max_stored_bytes: i64,
+    #[serde(default)]
+    pub allowed_source_secrets: Vec<String>,
+    #[serde(default)]
+    pub allowed_destination_origins: Vec<String>,
+    /// Explicit origin -> bearer environment names; HTTP requires opt-in per destination.
+    #[serde(default)]
+    pub allowed_destination_credentials: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub sources: HashMap<String, Source>,
+    #[serde(default)]
+    pub destinations: HashMap<String, Destination>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: Kind,
+    pub secret_env: String,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Github,
+    Stripe,
+    Generic,
+    Asaas,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Destination {
+    pub url: String,
+    pub bearer_env: Option<String>,
+    #[serde(default)]
+    pub signing_env: Option<String>,
+    pub allow_http: Option<bool>,
+    pub max_attempts: u32,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub source: String,
+    pub event: String,
+    #[serde(default)]
+    pub filters: HashMap<String, serde_json::Value>,
+    pub destinations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping: Option<crate::engine::Mapping>,
+}
+fn default_source_events() -> i64 {
+    1000
+}
+fn default_destination_pending() -> i64 {
+    250
+}
+fn default_free() -> u64 {
+    128 * 1024 * 1024
+}
+fn default_workers() -> usize {
+    4
+}
+fn default_rate() -> u32 {
+    120
+}
+fn default_bytes() -> i64 {
+    64 * 1024 * 1024
+}
+pub fn secret(name: &str) -> Result<String> {
+    let s = std::env::var(name).with_context(|| format!("missing environment variable {name}"))?;
+    if s.len() < 16 || s.chars().any(char::is_control) {
+        bail!("invalid secret in {name}");
+    }
+    Ok(s)
+}
+impl Config {
+    pub fn load(path: &str) -> Result<Self> {
+        let c: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        if !c.listen.ip().is_loopback() {
+            bail!("listen must be loopback; use a reverse proxy or tunnel");
+        }
+        if !(1024..=1048576).contains(&c.max_payload_bytes)
+            || !(1..=100000).contains(&c.max_pending)
+            || !(1..=100000).contains(&c.max_events)
+            || !(1..=365).contains(&c.retention_days)
+        {
+            bail!("invalid resource limits");
+        }
+        if !(1..=8).contains(&c.workers)
+            || !(1..=6000).contains(&c.requests_per_minute)
+            || !(1048576..=536870912).contains(&c.max_stored_bytes)
+        {
+            bail!("invalid worker, rate or storage limits");
+        }
+        if !(1..=100000).contains(&c.max_source_events)
+            || !(1..=100000).contains(&c.max_destination_pending)
+            || c.min_free_bytes < 16 * 1024 * 1024
+        {
+            bail!("invalid resilience limits");
+        }
+        secret(&c.admin_token_env)?;
+        let policy = Policy::from_config(&c)?;
+        policy.validate(&c.seed())?;
+        Ok(c)
+    }
+    pub fn seed(&self) -> Integrations {
+        Integrations {
+            sources: self.sources.clone(),
+            destinations: self.destinations.clone(),
+            routes: self.routes.clone(),
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Integrations {
+    pub sources: HashMap<String, Source>,
+    pub destinations: HashMap<String, Destination>,
+    pub routes: Vec<Route>,
+}
+impl Integrations {
+    pub fn targets(&self, source: &str, event: &str, payload: &serde_json::Value) -> Vec<String> {
+        let mut found = HashSet::new();
+        for r in &self.routes {
+            if r.source == source
+                && (r.event == "*" || r.event == event)
+                && r.filters.iter().all(|(p, v)| payload.pointer(p) == Some(v))
+            {
+                found.extend(r.destinations.iter().cloned());
+            }
+        }
+        let mut out: Vec<_> = found.into_iter().collect();
+        out.sort();
+        out
+    }
+}
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("invalid identifier {name}");
+    }
+    Ok(())
+}
+
+/// The browser can select only credentials and origins explicitly authorized by the operator.
+/// An origin allowlist is not a DNS/IP firewall. Only trusted operators should configure it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Policy {
+    pub source_secrets: HashSet<String>,
+    pub destination_origins: HashSet<String>,
+    pub destination_credentials: HashMap<String, HashSet<String>>,
+}
+fn parse_destination(url: &str) -> Result<reqwest::Url> {
+    let u = reqwest::Url::parse(url)?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        bail!("invalid destination URL");
+    }
+    Ok(u)
+}
+fn origin(url: &str) -> Result<String> {
+    Ok(parse_destination(url)?.origin().ascii_serialization())
+}
+fn declared_origin(url: &str) -> Result<String> {
+    let u = parse_destination(url)?;
+    if u.path() != "/" || u.query().is_some() {
+        bail!("allowlist entries must be origins, not paths");
+    }
+    Ok(u.origin().ascii_serialization())
+}
+fn env_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+    {
+        bail!("invalid environment reference");
+    }
+    Ok(())
+}
+impl Policy {
+    pub fn from_config(c: &Config) -> Result<Self> {
+        let mut p = Self {
+            source_secrets: c.allowed_source_secrets.iter().cloned().collect(),
+            destination_origins: HashSet::new(),
+            destination_credentials: HashMap::new(),
+        };
+        p.source_secrets
+            .extend(c.sources.values().map(|s| s.secret_env.clone()));
+        for o in &c.allowed_destination_origins {
+            p.destination_origins.insert(declared_origin(o)?);
+        }
+        for (o, names) in &c.allowed_destination_credentials {
+            let o = declared_origin(o)?;
+            p.destination_origins.insert(o.clone());
+            p.destination_credentials
+                .entry(o)
+                .or_default()
+                .extend(names.iter().cloned());
+        }
+        for d in c.destinations.values() {
+            let o = origin(&d.url)?;
+            p.destination_origins.insert(o.clone());
+            for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
+                p.destination_credentials
+                    .entry(o.clone())
+                    .or_default()
+                    .insert(env.clone());
+            }
+        }
+        if p.source_secrets.len() > 256
+            || p.destination_origins.len() > 256
+            || p.destination_credentials
+                .values()
+                .map(HashSet::len)
+                .sum::<usize>()
+                > 256
+        {
+            bail!("policy capacity exceeded");
+        }
+        for name in &p.source_secrets {
+            env_name(name)?;
+            if name == &c.admin_token_env {
+                bail!("admin token cannot be used as source credential");
+            }
+            secret(name)?;
+        }
+        for name in p.destination_credentials.values().flatten() {
+            env_name(name)?;
+            if name == &c.admin_token_env || p.source_secrets.contains(name) {
+                bail!("destination credentials must be separate from admin and source credentials");
+            }
+            secret(name)?;
+        }
+        Ok(p)
+    }
+    pub fn validate(&self, c: &Integrations) -> Result<()> {
+        if c.sources.len() > 128 || c.destinations.len() > 128 || c.routes.len() > 512 {
+            bail!("too many configured integrations");
+        }
+        for (name, s) in &c.sources {
+            validate_name(name)?;
+            if !self.source_secrets.contains(&s.secret_env) {
+                bail!("source {name}: credential not authorized");
+            }
+        }
+        for (name, d) in &c.destinations {
+            validate_name(name)?;
+            if d.url.len() > 2048 {
+                bail!("destination {name}: URL too long");
+            }
+            let u = parse_destination(&d.url)
+                .map_err(|_| anyhow::anyhow!("destination {name}: invalid URL"))?;
+            let o = u.origin().ascii_serialization();
+            if !self.destination_origins.contains(&o) {
+                bail!("destination {name}: origin not authorized");
+            }
+            if u.scheme() == "http" && d.allow_http != Some(true) {
+                bail!("destination {name}: HTTP requires explicit opt-in");
+            }
+            if !(1..=20).contains(&d.max_attempts) {
+                bail!("destination {name}: invalid max_attempts");
+            }
+            for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
+                if !self
+                    .destination_credentials
+                    .get(&o)
+                    .is_some_and(|names| names.contains(env))
+                {
+                    bail!("destination {name}: credential not authorized for origin");
+                }
+            }
+            if let Some(env) = &d.signing_env {
+                if d.bearer_env.as_ref() == Some(env) {
+                    bail!("destination {name}: signing and bearer credentials must differ");
+                }
+                crate::protocol::signing_key(&secret(env)?)?;
+            }
+        }
+        for r in &c.routes {
+            if !c.sources.contains_key(&r.source)
+                || r.event.is_empty()
+                || r.event.len() > 128
+                || r.event.chars().any(char::is_control)
+                || r.destinations.is_empty()
+                || r.destinations.len() > 128
+                || r.filters.len() > 32
+                || r.filters.keys().any(|k| !valid_pointer(k))
+            {
+                bail!("invalid route");
+            }
+            if let Some(mapping) = &r.mapping {
+                crate::engine::validate(mapping)?;
+            }
+            for d in &r.destinations {
+                if !c.destinations.contains_key(d) {
+                    bail!("unknown destination {d}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub(crate) fn valid_pointer(p: &str) -> bool {
+    if !p.starts_with('/') || p.len() > 512 {
+        return false;
+    }
+    let mut it = p.bytes();
+    while let Some(b) = it.next() {
+        if b == b'~' && !matches!(it.next(), Some(b'0' | b'1')) {
+            return false;
+        }
+    }
+    true
+}
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn origin_bound_credentials() {
+        let p = Policy {
+            source_secrets: HashSet::from(["SOURCE".into()]),
+            destination_origins: HashSet::from([
+                "https://example.com".into(),
+                "https://example.org".into(),
+            ]),
+            destination_credentials: HashMap::from([(
+                "https://example.com".into(),
+                HashSet::from(["TOKEN".into()]),
+            )]),
+        };
+        let mut i = Integrations {
+            sources: HashMap::new(),
+            destinations: HashMap::from([(
+                "d".into(),
+                Destination {
+                    url: "https://example.com/hook".into(),
+                    bearer_env: Some("TOKEN".into()),
+                    signing_env: None,
+                    allow_http: None,
+                    max_attempts: 3,
+                },
+            )]),
+            routes: vec![],
+        };
+        assert!(p.validate(&i).is_ok());
+        i.destinations.get_mut("d").unwrap().url = "https://example.org/hook".into();
+        assert!(p.validate(&i).is_err());
+        i.destinations.get_mut("d").unwrap().bearer_env = None;
+        assert!(p.validate(&i).is_ok());
+        i.destinations.get_mut("d").unwrap().url = "https://127.0.0.1/hook".into();
+        assert!(p.validate(&i).is_err());
+    }
+    #[test]
+    fn json_pointer_escaping() {
+        assert!(valid_pointer("/a~1b/~0"));
+        assert!(!valid_pointer("/a~2"));
+        assert!(!valid_pointer("a"));
+    }
+}

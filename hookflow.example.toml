@@ -1,0 +1,39 @@
+listen = "127.0.0.1:8080"
+database = "hookflow.db"
+admin_token_env = "HOOKFLOW_ADMIN_TOKEN"
+max_payload_bytes = 65536
+max_pending = 1000
+max_events = 5000
+retention_days = 7
+workers = 4
+requests_per_minute = 120
+max_stored_bytes = 67108864
+# Allowlist for the visual editor; existing TOML integrations are implicitly authorized.
+# New secrets are provisioned in the service environment, never in the browser.
+# allowed_source_secrets = ["HOOKFLOW_GITHUB_SECRET"]
+# allowed_destination_origins = ["https://agents.example.com"]
+# allowed_destination_credentials = { "https://agents.example.com" = ["AGENT_TOKEN"] }
+
+
+allowed_private_targets = { "http://127.0.0.1:9090" = ["127.0.0.1"] }
+max_source_events = 1000
+max_destination_pending = 250
+min_free_bytes = 134217728
+
+[sources.personal]
+kind = "generic"
+secret_env = "HOOKFLOW_PERSONAL_SECRET"
+
+[destinations.agent]
+url = "http://127.0.0.1:9090/events"
+allow_http = true
+max_attempts = 5
+# bearer_env = "AGENT_TOKEN"
+# signing_env = "AGENT_SIGNING_KEY" # whsec_ + base64 de 24 a 64 bytes aleatórios
+
+[[routes]]
+source = "personal"
+event = "*"
+destinations = ["agent"]
+# Optional exact JSON Pointer matching:
+# filters = { "/action" = "opened" }

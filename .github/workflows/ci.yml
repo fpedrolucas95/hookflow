@@ -1,0 +1,21 @@
+name: Release candidate validation
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Bootstrap only: commit this lockfile before tagging a release.
+      - run: test -f Cargo.lock || cargo generate-lockfile
+      - run: bash tests/validate.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hookflow-rc1-${{ runner.arch }}
+          path: |
+            target/release/hookflow
+            Cargo.lock

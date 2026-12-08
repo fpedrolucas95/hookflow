@@ -1,0 +1,24 @@
+import pathlib, tempfile, sqlite3, unittest, sys, stat
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'deploy'))
+from backup import copy_database
+class Backup(unittest.TestCase):
+ def test_wal_and_restore(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=pathlib.Path(temp); source=root/'live.db'; backup=root/'backup.db'; restored=root/'restored.db'
+   with sqlite3.connect(source) as live:
+    live.execute('PRAGMA journal_mode=WAL');live.execute('CREATE TABLE events(id TEXT)');live.execute("INSERT INTO events VALUES('committed')");live.commit();live.execute("INSERT INTO events VALUES('uncommitted')")
+    copy_database(source,backup)
+    with sqlite3.connect(backup) as db:self.assertEqual(db.execute('SELECT * FROM events').fetchall(),[('committed',)])
+    live.rollback()
+   copy_database(backup,restored)
+   with sqlite3.connect(restored) as db:self.assertEqual(db.execute('SELECT * FROM events').fetchall(),[('committed',)])
+   self.assertEqual(stat.S_IMODE(backup.stat().st_mode),0o600)
+   with self.assertRaises(FileExistsError):copy_database(source,backup)
+ def test_missing_and_sidecar(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=pathlib.Path(temp);source=root/'missing';destination=root/'out'
+   with self.assertRaises(FileNotFoundError):copy_database(source,destination)
+   with sqlite3.connect(source) as db:db.execute('CREATE TABLE t(x)')
+   (root/'out-wal').touch()
+   with self.assertRaises(FileExistsError):copy_database(source,destination)
+if __name__=='__main__':unittest.main()

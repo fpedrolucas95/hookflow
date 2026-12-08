@@ -1,0 +1,31 @@
+[Unit]
+Description=HookFlow webhook gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hookflow
+Group=hookflow
+WorkingDirectory=/var/lib/hookflow
+StateDirectory=hookflow
+StateDirectoryMode=0700
+EnvironmentFile=/etc/hookflow/secrets.env
+ExecStart=/usr/local/bin/hookflow /etc/hookflow/hookflow.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
