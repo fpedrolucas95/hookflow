@@ -165,12 +165,7 @@ async fn send(
             None,
         );
     };
-    let policy_check = config::Integrations {
-        sources: Default::default(),
-        destinations: std::collections::HashMap::from([(name.to_owned(), d.clone())]),
-        routes: vec![],
-    };
-    if a.policy.validate(&policy_check).is_err() {
+    if a.policy.validate_destination(name, &d).is_err() {
         return (
             false,
             false,
