@@ -50,7 +50,7 @@ Schema version 2 maintains global, source and destination quota counters using S
 
 - `max_database_bytes` (256 MiB by default) is a physical admission threshold for database + WAL + SHM, not a strict filesystem quota. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
 - Scheduler wakes on internal notifications and persisted retry/lease/inbox deadlines, with a bounded idle fallback of 30 seconds. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
-- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Client reuse, browser tests, alerting, stronger destination isolation and hardware benchmarks remain pending.
+- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Bounded HTTP client reuse is implemented: up to 16 cached origins, 60-second TTL, two idle connections per host, 30-second idle timeout, fresh DNS validation on every attempt. Browser tests, alerting, stronger destination isolation and hardware benchmarks remain pending.
 - Backup and restore scripts are in deploy/. Never restore over a live database or run two copies of pending deliveries unintentionally.
 - Do not expose the administrative API or Playground publicly without access controls and request limits.
 
