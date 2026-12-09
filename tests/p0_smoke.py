@@ -62,6 +62,8 @@ admin_token_env="HF_ADMIN"
 max_pending=10
 max_destination_pending=1
 max_events=100
+max_payload_bytes=65536
+retention_days=7
 allowed_private_targets={{ "{origin}"=["127.0.0.1"] }}
 [sources.test]
 kind="generic"
