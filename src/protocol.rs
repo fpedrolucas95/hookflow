@@ -65,7 +65,7 @@ pub async fn redeliver(
     let now = db::now();
     let mut tx = a.pool.begin().await?;
     // Dead letters can be recovered in place without duplicating stored bytes.
-    let recovered = sqlx::query("UPDATE deliveries SET state='pending',attempts=0,next_at=?,updated_at=?,last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=? AND state='dead' AND destination_snapshot IS NOT NULL").bind(now).bind(now).bind(&parent).execute(&mut *tx).await?.rows_affected();
+    let recovered = sqlx::query("UPDATE deliveries SET state='pending',attempts=0,next_at=?,retry_deadline=?+retry_window,updated_at=?,last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=? AND state='dead' AND destination_snapshot IS NOT NULL").bind(now).bind(now).bind(now).bind(&parent).execute(&mut *tx).await?.rows_affected();
     if recovered != 0 {
         let pending: i64 =
             sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
