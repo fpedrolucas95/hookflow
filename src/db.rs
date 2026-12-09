@@ -44,7 +44,10 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *tx)
             .await?;
     } else {
-        anyhow::ensure!(version == 4, "unsupported HookFlow schema; use a new database path");
+        anyhow::ensure!(
+            version == 5,
+            "unsupported HookFlow schema; use a new database path"
+        );
     }
     tx.commit().await?;
     Ok(())
