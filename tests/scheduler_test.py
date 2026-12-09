@@ -43,11 +43,11 @@ class SchedulerTest(unittest.TestCase):
         self.delivery("r","b","running",lease=160)
         self.assertEqual(self.deadline(),160)
 
-    def test_exhausted_and_finished_ignored(self):
+    def test_exhausted_pending_is_due_for_terminalization(self):
         self.delivery("a","a",due=1,attempts=3)
         self.delivery("b","b","delivered",due=2)
         self.delivery("c","c","dead",due=3)
-        self.assertIsNone(self.deadline())
+        self.assertEqual(self.deadline(),0)
 
     def test_deferred_inbox(self):
         self.db.execute("UPDATE events SET processing_state='pending',processing_next_at=123 WHERE id='e'")
