@@ -1,8 +1,8 @@
-# HookFlow — 1.0.0-rc.4
+# HookFlow — 1.0.0-rc.5
 
 Self-hosted webhook gateway and testing playground. Rust, Axum, Tokio and SQLite; embedded browser UI, single process.
 
-**Release candidate, not production-ready. RC4 upgrades RC3 schema version 1 to version 3 transactionally.** Older unversioned databases are rejected, not automatically deleted. Back up before upgrading; RC3 cannot open schema version 3.
+**Release candidate. RC5 requires a fresh schema 9 database.** Existing databases are rejected; do not overwrite them.
 
 ## Quick start
 
@@ -14,7 +14,7 @@ export HOOKFLOW_PERSONAL_SECRET="$(openssl rand -hex 32)"
 ./target/release/hookflow hookflow.toml
 ```
 
-Use a fresh database path for a new installation, or back up an existing RC3 database before upgrading. Open http://127.0.0.1:8080 and enter the admin token. The sample destination expects a local receiver on port 9090.
+Use a fresh database path for a new installation, and retain any previous database separately. Open http://127.0.0.1:8080 and enter the admin token. The sample destination expects a local receiver on port 9090.
 
 ## Features and guarantees
 
@@ -55,3 +55,11 @@ Schema version 3 maintains global, source and destination quota counters using S
 - Do not expose the administrative API or Playground publicly without access controls and request limits.
 
 See [historical architecture and API notes](docs/legacy-reference.md) for the earlier design; current code and this README take precedence.
+
+
+## RC5 self-service
+Use Connections → Integration assistant, or configure permissions and credentials in Settings. The wizard atomically creates the origin permission, inbound credential, destination and route. Test events are admitted through the durable inbox; simulation is side-effect-free. Destination diagnostics use an unauthenticated HEAD request with the same DNS/IP policy as delivery. An HTTP response proves connectivity, not webhook acceptance.
+
+Managed settings are sealed with AES-256-GCM using a random key in `<database>.vault-key` (0600). Keep a separate secure copy of this key: database backups alone cannot restore managed credentials. Never put the key beside off-device database backups unless separately protected. Restore the key as `<restored-database>.vault-key` before starting the service. Missing or altered key/ciphertext fails closed. This does not protect against compromise of the running process or host. URL-path tokens (such as native Discord and Telegram webhook URLs), event bodies and literal mappings are not vault credentials; avoid storing sensitive values in them.
+
+Templates: generic HTTP, ntfy, GitHub, Stripe, Asaas, Discord, Telegram. External ingress still requires separately configured public HTTPS; administration must remain private. ntfy topics without authentication are public; use synthetic data.

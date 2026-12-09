@@ -13,3 +13,4 @@ python3 tests/smoke.py
 python3 tests/p0_smoke.py
 python3 tests/crash_test.py
 python3 tests/playground_test.py --isolated
+python3 tests/rc5_e2e.py

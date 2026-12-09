@@ -387,6 +387,7 @@ async fn main() -> anyhow::Result<()> {
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
         )
         .route("/admin/managed", get(managed::get).post(managed::change).layer(DefaultBodyLimit::max(16384)))
+        .route("/admin/provision", post(managed::provision).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 262144)))
         .route("/admin/destination-diagnostic/{name}", post(diagnostics::check))
         .route("/admin/test-event", post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)))
         .route("/admin/destination-control", get(resilience::list))

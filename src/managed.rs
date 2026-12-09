@@ -137,3 +137,62 @@ pub fn validate_signing(m: &Managed, _name: &str, d: &config::Destination) -> an
     if let Some(key) = &d.signing_env { crate::protocol::signing_key(&resolve(m,key)?)?; }
     Ok(())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provision {
+    revision: i64,
+    name: String,
+    kind: config::Kind,
+    url: String,
+    event: String,
+    secret: Option<String>,
+    mapping: Option<crate::engine::Mapping>,
+    payload: serde_json::Value,
+}
+pub async fn provision(State(a): State<App>, h: HeaderMap, Json(req): Json<Provision>) -> ApiResult {
+    admin(&a, &h)?;
+    tokio::spawn(async move { provision_inner(a, req).await }).await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"provision task failed"))?
+}
+async fn provision_inner(a: App, req: Provision) -> ApiResult {
+    let mut current = a.integrations.write().await;
+    let mut managed = a.managed.write().await;
+    if current.revision != req.revision { return Err(error(StatusCode::CONFLICT,"configuration revision changed")); }
+    if req.name.len() > 40 || req.name.is_empty() || !req.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || current.integrations.sources.contains_key(&req.name) || current.integrations.destinations.contains_key(&req.name) { return Err(error(StatusCode::CONFLICT,"invalid or existing integration name")); }
+    let url = reqwest::Url::parse(&req.url).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid destination URL"))?;
+    if url.scheme() != "https" || url.fragment().is_some() || url.password().is_some() || !url.username().is_empty() { return Err(error(StatusCode::BAD_REQUEST,"HTTPS destination required")); }
+    let origin = url.origin().ascii_serialization();
+    let mut next = managed.clone();
+    if !a.base_policy.destination_origins.contains(&origin) && !next.origins.contains(&origin) { next.origins.push(origin); }
+    let key = format!("HF_MANAGED_{}",req.name);
+    if next.credentials.contains_key(&key) { return Err(error(StatusCode::CONFLICT,"credential already exists")); }
+    let generated = req.secret.is_none();
+    let value = req.secret.unwrap_or_else(fresh_secret);
+    next.credentials.insert(key.clone(), Credential { value: value.clone(), origin: None });
+    let mut integrations = current.integrations.clone();
+    integrations.sources.insert(req.name.clone(), config::Source { kind: req.kind, secret_env: key });
+    let destination: config::Destination = serde_json::from_value(json!({"url":req.url,"max_attempts":5})).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid destination"))?;
+    integrations.destinations.insert(req.name.clone(),destination);
+    integrations.routes.push(config::Route { source: req.name.clone(), event: req.event.clone(), destinations: vec![req.name.clone()], filters: Default::default(), mapping: req.mapping });
+    let p = policy(&a.base_policy,&next).map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY,"invalid integration policy"))?;
+    p.validate(&integrations).map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY,"invalid integration"))?;
+    if serde_json::to_vec(&req.payload).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid payload"))?.len() > a.cfg.max_payload_bytes { return Err(error(StatusCode::PAYLOAD_TOO_LARGE,"payload too large")); }
+    let event = if req.event == "*" { "test.event" } else { &req.event };
+    let plan = crate::engine::plan(&integrations,&req.name,event,&req.payload,a.cfg.max_payload_bytes).map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY,"invalid example mapping"))?;
+    if !plan.contains_key(&req.name) { return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"example does not route")); }
+    let revision = current.revision.checked_add(1).ok_or(error(StatusCode::CONFLICT,"revision exhausted"))?;
+    let body = serde_json::to_string(&integrations).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid configuration"))?;
+    let plaintext = serde_json::to_vec(&next).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid settings"))?;
+    let encrypted = a.vault.seal(&plaintext).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"vault encryption failed"))?;
+    let mut tx = a.pool.begin().await?;
+    sqlx::query("UPDATE integration_config SET revision=?,body=?,updated_at=? WHERE singleton=1 AND revision=?").bind(revision).bind(body).bind(db::now()).bind(current.revision).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO managed_settings(singleton,body) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET body=excluded.body").bind(encrypted).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO config_audit(revision,at,source_count,destination_count,route_count) VALUES(?,?,?,?,?)").bind(revision).bind(db::now()).bind(integrations.sources.len() as i64).bind(integrations.destinations.len() as i64).bind(integrations.routes.len() as i64).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM config_audit WHERE revision<=?").bind(revision-1000).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO operational_audit(at,action,target) VALUES(?,'provision_integration',?)").bind(db::now()).bind(&req.name).execute(&mut *tx).await?;
+    tx.commit().await?;
+    *managed = next;
+    *a.policy.write().await = p;
+    *current = crate::integrations::Snapshot { revision, integrations };
+    Ok(([("cache-control","no-store")],Json(json!({"revision":revision,"name":req.name,"generated_secret":if generated { Some(value) } else { None }}))).into_response())
+}
