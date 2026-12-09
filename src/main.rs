@@ -410,7 +410,12 @@ async fn admit_http(
     let Ok(_permit) = a.http_slots.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "HTTP concurrency exceeded").into_response();
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(a.cfg.request_timeout_seconds),
+        next.run(request),
+    )
+    .await
+    {
         Ok(response) => response,
         Err(_) => error(StatusCode::REQUEST_TIMEOUT, "request deadline exceeded").into_response(),
     }
