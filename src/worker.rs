@@ -33,6 +33,7 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
     }
 }
 async fn cleanup(a: &App) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM admin_sessions WHERE expires_at<=?").bind(db::now()).execute(&a.pool).await?;
     let cutoff = db::now() - a.cfg.retention_days * 86400;
     // Keep dead letters until replay; prune successful and unrouted events only.
     sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;

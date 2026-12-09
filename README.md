@@ -70,7 +70,7 @@ export HOOKFLOW_PERSONAL_SECRET="$(openssl rand -hex 32)"
 ./target/release/hookflow hookflow.toml
 ```
 
-Acesse [http://127.0.0.1:8080](http://127.0.0.1:8080) e entre com o valor de `HOOKFLOW_ADMIN_TOKEN`.
+Acesse [http://localhost:8080](http://localhost:8080) e utilize o valor de `HOOKFLOW_ADMIN_TOKEN` uma única vez para criar a senha administrativa. Depois, o navegador pode permanecer conectado por até 30 dias.
 
 Utilize um caminho de banco de dados novo se a versão instalada não reconhecer o schema existente. O HookFlow não apaga bancos incompatíveis automaticamente.
 
@@ -185,3 +185,7 @@ Consulte a documentação e os resultados do CI antes de utilizar o projeto em a
 ## Licença
 
 O HookFlow é um projeto de código aberto distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
+
+### Acesso administrativo
+
+Configure `admin_origin` com a origem exata do navegador (por padrão `http://localhost:<porta>`). Para acesso remoto utilize HTTPS, com a origem correspondente configurada; não exponha a administração no endpoint público de webhooks. A sessão usa cookie HttpOnly, SameSite=Strict e Secure em HTTPS; alterações exigem origem e cabeçalho CSRF. Senhas são derivadas com PBKDF2-HMAC-SHA256 (600 mil iterações e salt aleatório). Sessões são revogáveis e seus tokens são armazenados apenas como hashes no SQLite. O token administrativo original continua sendo a credencial da API e de recuperação. Alterar a senha revoga todas as sessões. WebAuthn/passkeys não estão implementados nesta alteração.

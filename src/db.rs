@@ -43,9 +43,11 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         sqlx::raw_sql(include_str!("../schema.sql"))
             .execute(&mut *tx)
             .await?;
+    } else if version == 9 {
+        sqlx::raw_sql(include_str!("../sql/auth_schema.sql")).execute(&mut *tx).await?;
     } else {
         anyhow::ensure!(
-            version == 9,
+            version == 10,
             "unsupported HookFlow schema; use a new database path"
         );
     }

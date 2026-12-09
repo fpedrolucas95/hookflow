@@ -12,6 +12,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub database: PathBuf,
     pub admin_token_env: String,
+    #[serde(default)]
+    pub admin_origin: String,
     pub max_payload_bytes: usize,
     pub max_pending: i64,
     #[serde(default = "default_source_events")]
@@ -169,7 +171,7 @@ pub fn secret(name: &str) -> Result<String> {
 }
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
-        let c: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
         if !c.listen.ip().is_loopback() {
             bail!("listen must be loopback; use a reverse proxy or tunnel");
         }
@@ -217,6 +219,9 @@ impl Config {
                 bail!("invalid destination byte limit");
             }
         }
+        if c.admin_origin.is_empty() { c.admin_origin = format!("http://localhost:{}",c.listen.port()); }
+        let parsed = reqwest::Url::parse(&c.admin_origin)?;
+        anyhow::ensure!(parsed.origin().ascii_serialization() == c.admin_origin && parsed.username().is_empty() && parsed.password().is_none() && (parsed.scheme()=="https" || (parsed.scheme()=="http" && matches!(parsed.host_str(),Some("localhost"|"127.0.0.1"|"[::1]")))), "admin_origin must be an HTTPS origin or local HTTP origin");
         secret(&c.admin_token_env)?;
         let policy = Policy::from_config(&c)?;
         policy.validate(&c.seed())?;

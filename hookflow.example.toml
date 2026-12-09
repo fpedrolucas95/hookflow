@@ -1,6 +1,8 @@
 listen = "127.0.0.1:8080"
 database = "hookflow.db"
 admin_token_env = "HOOKFLOW_ADMIN_TOKEN"
+# Browser origin (exact, no trailing slash); default http://localhost:<listen port>.
+# admin_origin = "http://localhost:8080"
 max_payload_bytes = 65536
 max_pending = 1000
 max_events = 5000
