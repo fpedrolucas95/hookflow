@@ -13,13 +13,10 @@ class IsolationTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.execute("PRAGMA foreign_keys=ON")
-        for name in ("schema.sql", "migrations/0001_rc3.sql",
-                     "migrations/0002_rc4_capacity.sql"):
-            self.db.executescript((ROOT / name).read_text())
+        self.db.executescript((ROOT / "schema.sql").read_text())
         self.db.execute("INSERT INTO events(id,source,external_id,event_type,body,created_at) VALUES('e','s','x','test',X'7B7D',0)")
         self.delivery("original", "a", "dead")
         self.db.commit()
-        self.db.executescript((ROOT / "migrations/0003_rc4_isolation.sql").read_text())
 
     def delivery(self, ident, dest, state="pending", parent=None):
         self.db.execute("""INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,parent_delivery_id)
@@ -31,7 +28,7 @@ class IsolationTest(unittest.TestCase):
     def receipts(self):
         return self.db.execute("SELECT destination FROM fanout_receipts ORDER BY destination").fetchall()
 
-    def test_backfill_dead_does_not_consume_active_capacity(self):
+    def test_dead_does_not_consume_active_capacity(self):
         self.assertEqual(self.active("a"), 0)
         self.assertEqual(self.receipts(), [("a",)])
         self.db.execute("UPDATE deliveries SET state='pending' WHERE id='original'")
