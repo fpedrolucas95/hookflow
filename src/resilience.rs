@@ -8,6 +8,15 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
+pub fn endpoint_key(name: &str, url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    digest.update(url.as_bytes());
+    hex::encode(digest.finalize())
+}
+
 pub fn disk_ok(a: &App) -> bool {
     let parent = a
         .cfg
@@ -43,16 +52,12 @@ pub async fn storage_admits(a: &App, conn: &mut sqlx::SqliteConnection) -> bool 
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
     let now = db::now();
-    let names: Vec<String> = a
-        .integrations
-        .read()
-        .await
-        .integrations
-        .destinations
-        .keys()
-        .cloned()
+    let current = a.integrations.read().await;
+    let names: std::collections::HashMap<String, String> = current.integrations.destinations.iter()
+        .map(|(name, d)| (name.clone(), endpoint_key(name, &d.url)))
         .collect();
-    let rows=sqlx::query("SELECT n.destination,coalesce(c.paused,0) AS paused,coalesce(c.failures,0) AS failures,coalesce(c.open_until,0) AS open_until FROM (SELECT destination FROM destination_control UNION SELECT destination FROM deliveries UNION SELECT value AS destination FROM json_each(?)) n LEFT JOIN destination_control c ON c.destination=n.destination ORDER BY n.destination").bind(serde_json::to_string(&names).unwrap_or_else(|_|"[]".into())).fetch_all(&a.pool).await?;
+    drop(current);
+    let rows=sqlx::query("SELECT n.destination,coalesce(c.paused,0) AS paused,coalesce(ec.failures,0) AS failures,coalesce(ec.open_until,0) AS open_until FROM (SELECT destination FROM destination_control UNION SELECT destination FROM deliveries UNION SELECT key AS destination FROM json_each(?)) n LEFT JOIN destination_control c ON c.destination=n.destination LEFT JOIN endpoint_circuit ec ON ec.endpoint_key=(SELECT value FROM json_each(?) WHERE key=n.destination) ORDER BY n.destination").bind(serde_json::to_string(&names).unwrap_or_else(|_|"{}".into())).bind(serde_json::to_string(&names).unwrap_or_else(|_|"{}".into())).fetch_all(&a.pool).await?;
     let items:Vec<_>=rows.iter().map(|r|{let until:i64=r.get("open_until");json!({"destination":r.get::<String,_>("destination"),"paused":r.get::<bool,_>("paused"),"failures":r.get::<i64,_>("failures"),"open_until":until,"circuit":if until>now {"open"}else if until>0 {"half_open"}else{"closed"}})}).collect();
     Ok((
         [("cache-control", "no-store")],
