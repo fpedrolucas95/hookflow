@@ -181,3 +181,7 @@ A bateria utiliza Python 3.11+ e Node.js. O pipeline do GitHub Actions contempla
 O HookFlow está em desenvolvimento ativo. Issues, sugestões e pull requests são bem-vindos, especialmente relacionados à confiabilidade das entregas, experiência de integração e execução em hardware de baixo consumo.
 
 Consulte a documentação e os resultados do CI antes de utilizar o projeto em ambientes críticos.
+
+## Licença
+
+O HookFlow é um projeto de código aberto distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
