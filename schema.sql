@@ -176,4 +176,14 @@ CREATE TRIGGER quota_delivery_delete BEFORE DELETE ON deliveries BEGIN
  DELETE FROM capacity_destination WHERE destination=OLD.destination AND deliveries=0;
 END;
 
-PRAGMA user_version = 4;
+-- Compact deduplication keys outlive retained event payloads.
+CREATE TABLE deduplication_keys (
+ source TEXT NOT NULL, external_id TEXT NOT NULL,
+ event_id TEXT NOT NULL, event_type TEXT NOT NULL,
+ body_hash BLOB NOT NULL CHECK(length(body_hash)=32),
+ expires_at INTEGER NOT NULL,
+ PRIMARY KEY(source,external_id)
+) WITHOUT ROWID;
+CREATE INDEX deduplication_expiry ON deduplication_keys(expires_at);
+
+PRAGMA user_version = 5;
