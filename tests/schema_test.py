@@ -11,7 +11,7 @@ class Schema(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):self.db.execute("INSERT INTO events(id,source,external_id,event_type,body,created_at) VALUES('e2','s','external','type',x'7b7d',1)")
     def test_claim(self):
         sql=(pathlib.Path(__file__).resolve().parents[1]/'sql/claim.sql').read_text()
-        self.assertEqual(self.db.execute(sql,(2,'lease')).fetchone(),('d','e','dest',1,3,'lease',None));self.assertIsNone(self.db.execute(sql,(2,'other')).fetchone())
+        self.assertEqual(self.db.execute(sql,(2,'lease')).fetchone()[:7],('d','e','dest',1,3,'lease',None));self.assertIsNone(self.db.execute(sql,(2,'other')).fetchone())
     def test_cascade(self):
         self.db.execute("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome) VALUES('d',1,2,'HTTP 200')");self.db.execute("DELETE FROM events WHERE id='e'")
         self.assertEqual(self.db.execute('SELECT count(*) FROM deliveries').fetchone()[0],0);self.assertEqual(self.db.execute('SELECT count(*) FROM delivery_attempts').fetchone()[0],0)

@@ -1,57 +1,187 @@
-# HookFlow — 1.0.0-rc.4
+# HookFlow
 
-Self-hosted webhook gateway and testing playground. Rust, Axum, Tokio and SQLite; embedded browser UI, single process.
+**HookFlow** é uma plataforma self-hosted para receber, gerenciar, transformar e encaminhar webhooks entre aplicações e serviços.
 
-**Release candidate, not production-ready. RC4 upgrades RC3 schema version 1 to version 3 transactionally.** Older unversioned databases are rejected, not automatically deleted. Back up before upgrading; RC3 cannot open schema version 3.
+Desenvolvido em Rust, o projeto foi pensado para funcionar com poucos recursos, desde uma pequena VPS até um Raspberry Pi ou uma TV Box com Linux. A interface web, o motor de processamento e o armazenamento local fazem parte de uma única aplicação, sem depender de Docker, Redis ou de um servidor de banco de dados externo.
 
-## Quick start
+## Por que HookFlow?
 
-```sh
+Webhooks são uma forma simples de conectar sistemas, mas gerenciar essas integrações pode se tornar complicado quando existem diferentes formatos de dados, destinos indisponíveis ou eventos que precisam ser reenviados.
+
+O HookFlow centraliza esse processo. Em vez de cada aplicação precisar implementar suas próprias regras de encaminhamento, retentativas e monitoramento, é possível configurar as conexões em um único lugar e acompanhar o que aconteceu com cada evento.
+
+## Funcionalidades
+
+- **Origens:** recebimento autenticado de webhooks do GitHub, Stripe, Asaas e aplicações que utilizam HTTP e JSON.
+- **Conexões:** encaminhamento de eventos para um ou mais destinos, com filtros por tipo de evento e conteúdo.
+- **Transformação de dados:** editor visual para selecionar campos, definir valores fixos e construir mensagens dinâmicas.
+- **Integrações:** assistente de configuração com modelos para serviços como ntfy, Discord e Telegram.
+- **Filas persistentes:** armazenamento de eventos antes do processamento, com recuperação de entregas interrompidas.
+- **Retentativas:** backoff, circuit breaker, pausa e retomada de destinos e recuperação de entregas com falha (Dead Letter Queue).
+- **Deduplicação:** identificação de eventos repetidos por origem, ID e conteúdo, dentro da política de retenção das chaves.
+- **Monitoramento:** histórico de eventos, tentativas, payloads, métricas e diagnóstico de conectividade.
+- **Playground:** endpoints temporários para capturar e inspecionar requisições HTTP.
+- **Segurança:** autenticação, autorização de destinos, proteção contra SSRF e gerenciamento de credenciais com criptografia em repouso.
+
+## Como funciona
+
+```mermaid
+flowchart LR
+    A["GitHub / Stripe / APIs"] --> B["Recebimento e autenticação"]
+    B --> C["Fila persistente"]
+    C --> D["Filtros e transformação"]
+    D --> E["Entrega"]
+    E --> F["Serviços e aplicações"]
+    E -->|Falha temporária| G["Retentativas"]
+    G --> E
+    E -->|Falha definitiva| H["Dead Letter Queue"]
+```
+
+Um evento pode ser encaminhado para vários destinos independentes. Se um serviço estiver indisponível, o HookFlow pode continuar processando as entregas destinadas aos demais serviços, respeitando os limites compartilhados de armazenamento e processamento.
+
+As entregas seguem o modelo *at-least-once*. Os consumidores devem utilizar a chave de idempotência enviada pelo HookFlow para evitar efeitos duplicados quando uma entrega precisar ser repetida.
+
+## Instalação
+
+### Requisitos
+
+- Linux ou macOS para compilação e execução.
+- Rust e Cargo (toolchain estável).
+- OpenSSL CLI para gerar os segredos iniciais.
+
+### Executando localmente
+
+Clone o repositório e compile o projeto:
+
+```bash
+git clone https://github.com/fpedrolucas95/hookflow.git
+cd hookflow
 cargo build --release --locked
+```
+
+Crie a configuração e os segredos:
+
+```bash
 cp hookflow.example.toml hookflow.toml
+
 export HOOKFLOW_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export HOOKFLOW_PERSONAL_SECRET="$(openssl rand -hex 32)"
+
 ./target/release/hookflow hookflow.toml
 ```
 
-Use a fresh database path for a new installation, or back up an existing RC3 database before upgrading. Open http://127.0.0.1:8080 and enter the admin token. The sample destination expects a local receiver on port 9090.
+Acesse [http://127.0.0.1:8080](http://127.0.0.1:8080) e entre com o valor de `HOOKFLOW_ADMIN_TOKEN`.
 
-## Features and guarantees
+Utilize um caminho de banco de dados novo se a versão instalada não reconhecer o schema existente. O HookFlow não apaga bancos incompatíveis automaticamente.
 
-- Authenticated JSON ingress: GitHub, Stripe, Asaas and generic Bearer.
-- Durable inbox, deduplication within retained history, revisioned routing, JSON Pointer filters and mapping, independently admitted, transactional fan-out.
-- At-least-once delivery, retry/backoff, circuit breaker, pause/resume, DLQ, redelivery, immutable destination snapshots.
-- Capacity-blocked events stay pending, retain their configuration revision and become eligible again after 30 seconds. Permanent mapping failures require manual reprocessing. Available destinations are admitted independently of saturated destinations; durable receipts prevent duplicate original fan-out even after a delivery is discarded. Partial reprocessing preserves the original configuration revision.
-- Successful and unrouted events are eligible for retention cleanup. Dead deliveries and permanently failed events are retained by default; `failure_retention_days` opts in to bounded deletion of terminal failures.
-- Maintenance runs approximately every minute, removes up to 500 eligible events and prunes up to 500 old operational audit records toward a target of 10,000. These are not hard physical disk limits.
-- Playground: temporary capture URLs, 8 sessions, 30 captures/session, 64 KiB bodies, estimated 4 MiB stored data, 60 requests/min/session, one-hour TTL with active cleanup. Raw query and body may contain sensitive data; use synthetic data only.
-- Egress policy, origin-bound secrets, IPv4 DNS pinning, no redirects or proxies. Keep administration private behind a trusted reverse proxy. TLS termination is external.
+O arquivo [hookflow.example.toml](hookflow.example.toml) inclui uma origem genérica e um destino local de exemplo na porta 9090. Esse destino só funciona se houver um serviço HTTP recebendo eventos nesse endereço.
 
-## Validation
+### Instalando como serviço no Linux
 
-```sh
+Em distribuições com systemd, o projeto disponibiliza um instalador:
+
+```bash
+sudo bash deploy/install.sh target/release/hookflow
+```
+
+Confira a configuração em `/etc/hookflow/hookflow.toml` e inicie o serviço:
+
+```bash
+sudo systemctl enable --now hookflow
+```
+
+O instalador também disponibiliza scripts de backup e uma unidade systemd para agendamento de cópias do banco.
+
+## Sua primeira integração
+
+Uma maneira simples de experimentar o HookFlow é enviar uma notificação utilizando o [ntfy](https://ntfy.sh), que permite testar notificações sem criar uma conta.
+
+1. Acesse **Conexões** e abra o assistente de integração.
+2. Selecione o modelo **ntfy** e informe um identificador e um canal de teste.
+3. Confirme a autorização do destino e crie a integração.
+4. Abra o canal correspondente em `https://ntfy.sh/<canal>`.
+5. Utilize **Testar agora** para simular a transformação ou enviar uma notificação real.
+6. Acompanhe o evento e suas tentativas de entrega na interface.
+
+A simulação não realiza requisições externas. O teste real passa pela mesma fila de processamento utilizada pelos webhooks recebidos de outros sistemas.
+
+Canais públicos do ntfy não são privados: utilize dados fictícios e um identificador aleatório.
+
+## Desempenho
+
+O projeto busca manter um baixo consumo de memória e CPU mesmo em dispositivos com recursos limitados.
+
+Uma build anterior foi testada em uma UniTV V10 com processador Allwinner H616 (ARM64), aproximadamente 1 GB de RAM e armazenamento eMMC.
+
+| Cenário | Resultado observado |
+| --- | ---: |
+| Tamanho do executável | 8,54 MiB |
+| Memória RSS em repouso | 9,31 MiB |
+| CPU em repouso (um núcleo) | 0,033% |
+| Latência p95 a 10 eventos/s | 9,08 ms |
+| Fan-out de 100 eventos para 4 destinos | 400 entregas concluídas |
+| Rajada de 5.000 eventos, 1 worker | 5.000 entregas concluídas |
+| Pico de RSS nessa rajada | 20,52 MiB |
+
+Os resultados correspondem a testes locais com payloads de aproximadamente 1 KiB e não representam uma garantia de capacidade em produção nem uma medição da build atual. O servidor receptor, o armazenamento, a quantidade de destinos e a latência da rede influenciam o desempenho.
+
+É possível reproduzir os benchmarks em Linux:
+
+```bash
+python3 benchmarks/run.py --scenario steady --events 100 --workers 2
+python3 benchmarks/run.py --scenario burst --events 5000 --workers 1 --concurrency 32 --timeout 300
+```
+
+## Segurança e operação
+
+O painel administrativo deve permanecer em uma rede confiável ou ser acessado por um túnel. Para receber webhooks externos, utilize um proxy reverso ou túnel HTTPS que exponha apenas as rotas necessárias de recebimento.
+
+- Novas origens de destino podem ser autorizadas pela interface; exceções para endereços privados exigem configuração explícita no servidor.
+- A resolução DNS é validada em cada tentativa; redirecionamentos e proxies HTTP automáticos são desabilitados.
+- Credenciais gerenciadas são protegidas com AES-256-GCM. A chave fica em `<database>.vault-key`, com permissões privadas. Guarde uma cópia segura e separada da chave: o backup do SQLite sozinho não permite restaurar essas credenciais.
+- Tokens incluídos diretamente em URLs, payloads ou valores fixos de transformação não são protegidos pelo cofre. Evite armazenar segredos nesses campos.
+- Os limites de armazenamento são mecanismos de admissão, não quotas físicas rígidas do sistema de arquivos. Eventos com falha retidos podem exigir intervenção.
+- O diagnóstico HTTP utiliza HEAD sem credenciais. Uma resposta HTTP indica conectividade, mas não comprova que o destino aceitará um webhook real.
+
+## Tecnologias
+
+- **Rust** — motor de processamento.
+- **Axum e Tokio** — servidor HTTP e execução assíncrona.
+- **SQLite e SQLx** — persistência de eventos, entregas e configurações.
+- **HTML, CSS e JavaScript** — interface web incorporada ao executável.
+
+## Estrutura do projeto
+
+```text
+├── assets/          # Interface web
+├── benchmarks/      # Testes de desempenho
+├── deploy/          # Instalação, systemd e backup
+├── docs/            # Documentação técnica
+├── sql/             # Consultas de processamento e entrega
+├── src/             # Motor de webhooks e API
+├── tests/           # Testes automatizados
+└── schema.sql       # Estrutura do banco de dados
+```
+
+## Desenvolvimento e testes
+
+O projeto inclui testes de integração, recuperação após interrupção, isolamento de destinos, transformação, Playground e gerenciamento de integrações.
+
+```bash
 cargo fmt --all -- --check
 cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo audit --deny warnings
-cargo machete
 bash tests/validate.sh
 ```
 
-Install cargo-audit and cargo-machete separately. Python 3.11+ and Node.js are required for validation. CI targets Linux x86-64 and ARM64. RC4 must pass the pipeline before promotion; actual UniTV benchmarks and deployment remain pending.
+A bateria utiliza Python 3.11+ e Node.js. O pipeline do GitHub Actions contempla Linux x86-64 e ARM64, além de auditoria de dependências.
 
-## RC4 capacity accounting
+## Contribuições
 
-Schema version 3 maintains global, source and destination quota counters using SQLite triggers in the same transaction as the originating records. Startup backfills the counters from existing RC3 data. JSON snapshots are charged by UTF-8 bytes; mapped payloads replace the original payload charge per destination, and retained completed deliveries remain charged. The counters are logical quotas, not a physical disk limit. The event body, revision and destination/payload snapshots are immutable.
+O HookFlow está em desenvolvimento ativo. Issues, sugestões e pull requests são bem-vindos, especialmente relacionados à confiabilidade das entregas, experiência de integração e execução em hardware de baixo consumo.
 
-`destination_pending_limits` and `destination_byte_limits` are optional TOML tables keyed by logical destination. Active quotas count pending and running deliveries only. Dead and completed deliveries remain charged to retained bytes. DLQ recovery requeues the same delivery, preserving its ID, payload and history; deliberate replay of a successful delivery creates a new record. Shared global quotas still apply to all destinations.
+Consulte a documentação e os resultados do CI antes de utilizar o projeto em ambientes críticos.
 
-## Operational limitations
+## Licença
 
-- `max_database_bytes` (256 MiB by default) is an admission threshold for live SQLite pages plus WAL + SHM, not a strict filesystem quota. Free-list pages can be reused after retention. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file; for existing databases, physical compaction requires an offline maintenance window and sufficient free disk space. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
-- Scheduler wakes on internal notifications and persisted retry/lease/inbox deadlines, with a bounded idle fallback of 30 seconds. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
-- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Bounded HTTP client reuse is implemented: up to 16 cached origins, 60-second TTL, two idle connections per host, 30-second idle timeout, fresh DNS validation on every attempt. Browser tests, alerting, hardware benchmarks and further reliability/performance refinements remain pending.
-- Backup and restore scripts are in deploy/. Never restore over a live database or run two copies of pending deliveries unintentionally.
-- Do not expose the administrative API or Playground publicly without access controls and request limits.
-
-See [historical architecture and API notes](docs/legacy-reference.md) for the earlier design; current code and this README take precedence.
+O HookFlow é um projeto de código aberto distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.

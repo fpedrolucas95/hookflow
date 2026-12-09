@@ -1,7 +1,8 @@
 [package]
 name = "hookflow"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.5"
 edition = "2021"
+license = "MIT"
 rust-version = "1.85"
 
 [dependencies]
@@ -23,6 +24,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 fs2 = "0.4"
+ring = "0.17"
 
 [profile.release]
 lto = "thin"

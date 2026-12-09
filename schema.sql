@@ -1,4 +1,4 @@
--- HookFlow RC4 canonical schema. Initialize only in a fresh database.
+-- HookFlow RC5 canonical schema. Initialize only in a fresh database.
 CREATE TABLE IF NOT EXISTS config_revisions (revision INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
  id TEXT PRIMARY KEY, source TEXT NOT NULL, external_id TEXT NOT NULL,
@@ -194,4 +194,5 @@ CREATE TABLE deduplication_keys (
 CREATE INDEX deduplication_expiry ON deduplication_keys(expires_at);
 
 CREATE INDEX deliveries_retry_deadline ON deliveries(retry_deadline) WHERE state='pending';
-PRAGMA user_version = 7;
+CREATE TABLE managed_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL);
+PRAGMA user_version = 9;

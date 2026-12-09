@@ -19,6 +19,14 @@ pub enum Field {
     Metadata {
         field: Metadata,
     },
+    Template { segments: Vec<Segment> },
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Segment {
+    Text { value: String },
+    Pointer { path: String, #[serde(default)] optional: bool },
+    Metadata { field: Metadata },
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +44,14 @@ pub fn validate(mapping: &Mapping) -> Result<()> {
     for (key, field) in mapping {
         if key.is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
             bail!("invalid mapping key");
+        }
+        if let Field::Template { segments } = field {
+            if segments.is_empty() || segments.len() > 64 { bail!("invalid template segments"); }
+            for segment in segments {
+                if let Segment::Pointer { path, .. } = segment {
+                    if !crate::config::valid_pointer(path) { bail!("invalid template pointer"); }
+                }
+            }
         }
         if let Field::Pointer { path, .. } = field {
             if !path.is_empty() && !crate::config::valid_pointer(path) {
@@ -66,6 +82,24 @@ fn render(
                 None => bail!("required mapping field is missing"),
             },
             Field::Literal { value } => value,
+            Field::Template { segments } => {
+                let mut text = String::new();
+                for segment in segments {
+                    match segment {
+                        Segment::Text { value } => text.push_str(value),
+                        Segment::Metadata { field } => text.push_str(match field { Metadata::Source => source, Metadata::Event => event }),
+                        Segment::Pointer { path, optional } => match payload.pointer(path) {
+                            Some(Value::String(s)) => text.push_str(s),
+                            Some(v) => text.push_str(&serde_json::to_string(v)?),
+                            None if *optional => {},
+                            None => bail!("required template field is missing"),
+                        }
+                    }
+                    if text.len() > limit { bail!("mapped payload exceeds limit"); }
+                }
+                owned = Value::String(text);
+                &owned
+            },
             Field::Metadata { field } => {
                 owned = Value::String(
                     match field {

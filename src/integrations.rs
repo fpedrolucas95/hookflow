@@ -43,21 +43,13 @@ pub async fn load(
 pub async fn get_config(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
     let current = a.integrations.read().await;
-    Ok(([ ("cache-control","no-store") ],Json(json!({"revision":current.revision,"integrations":current.integrations,"policy":&*a.policy}))).into_response())
+    Ok(([ ("cache-control","no-store") ],Json(json!({"revision":current.revision,"integrations":current.integrations,"policy":&*a.policy.read().await}))).into_response())
 }
 
 pub async fn put_config(State(a): State<App>, h: HeaderMap, body: Bytes) -> ApiResult {
     admin(&a, &h)?;
     let next: Snapshot = serde_json::from_slice(&body)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid configuration JSON"))?;
-    if let Err(e) = a.policy.validate(&next.integrations) {
-        // Validation errors do not include secret values or full URLs.
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error":e.to_string()})),
-        )
-            .into_response());
-    }
     // Keep commit + publication running even if the HTTP request is cancelled.
     tokio::spawn(async move { apply(a, next).await })
         .await
@@ -65,6 +57,22 @@ pub async fn put_config(State(a): State<App>, h: HeaderMap, body: Bytes) -> ApiR
 }
 async fn apply(a: App, next: Snapshot) -> ApiResult {
     let mut current = a.integrations.write().await;
+    if let Err(e) = a.policy.read().await.validate(&next.integrations) {
+        // Validation errors do not include secret values or full URLs.
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":e.to_string()})),
+        )
+            .into_response());
+    }
+    {
+        let managed = a.managed.read().await;
+        for (name, d) in &next.integrations.destinations {
+            if crate::managed::validate_signing(&managed,name,d).is_err() {
+                return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"invalid signing credential"));
+            }
+        }
+    }
     if current.revision != next.revision {
         return Err(error(
             StatusCode::CONFLICT,
@@ -103,7 +111,8 @@ async fn apply(a: App, next: Snapshot) -> ApiResult {
             .is_some_and(|s| s.kind == old.kind)
         {
             let used: i64 =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE source=?)")
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE source=? UNION ALL SELECT 1 FROM deduplication_keys WHERE source=?)")
+                    .bind(name)
                     .bind(name)
                     .fetch_one(&mut *tx)
                     .await?;

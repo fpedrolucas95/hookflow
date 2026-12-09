@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "hookflow"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -526,6 +526,7 @@ dependencies = [
  "hmac",
  "httpdate",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
