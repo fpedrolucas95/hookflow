@@ -12,6 +12,10 @@ CREATE TABLE IF NOT EXISTS deliveries (
  destination TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','running','delivered','dead')),
  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
  next_at INTEGER NOT NULL, last_error TEXT, updated_at INTEGER NOT NULL,
+ retry_deadline INTEGER NOT NULL DEFAULT 9223372036854775807,
+ retry_base INTEGER NOT NULL DEFAULT 10 CHECK(retry_base>0),
+ retry_cap INTEGER NOT NULL DEFAULT 28800 CHECK(retry_cap>=retry_base),
+ retry_window INTEGER NOT NULL DEFAULT 86400 CHECK(retry_window>0),
  lease_token TEXT, lease_until INTEGER, destination_snapshot TEXT,
  parent_delivery_id TEXT,
  config_revision_snapshot INTEGER,
@@ -186,4 +190,5 @@ CREATE TABLE deduplication_keys (
 ) WITHOUT ROWID;
 CREATE INDEX deduplication_expiry ON deduplication_keys(expires_at);
 
-PRAGMA user_version = 5;
+CREATE INDEX deliveries_retry_deadline ON deliveries(retry_deadline) WHERE state='pending';
+PRAGMA user_version = 6;
