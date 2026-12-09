@@ -1,9 +1,10 @@
+-- HookFlow RC4 canonical schema. Initialize only in a fresh database.
 CREATE TABLE IF NOT EXISTS config_revisions (revision INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
  id TEXT PRIMARY KEY, source TEXT NOT NULL, external_id TEXT NOT NULL,
  event_type TEXT NOT NULL, body BLOB NOT NULL, created_at INTEGER NOT NULL,
  processing_state TEXT NOT NULL DEFAULT 'processed' CHECK(processing_state IN ('pending','processed','failed')),
- processing_error TEXT, config_revision INTEGER REFERENCES config_revisions(revision),
+ processing_error TEXT, processing_next_at INTEGER NOT NULL DEFAULT 0, config_revision INTEGER REFERENCES config_revisions(revision),
  UNIQUE(source, external_id)
 );
 CREATE TABLE IF NOT EXISTS deliveries (
@@ -13,7 +14,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
  next_at INTEGER NOT NULL, last_error TEXT, updated_at INTEGER NOT NULL,
  lease_token TEXT, lease_until INTEGER, destination_snapshot TEXT,
  parent_delivery_id TEXT,
- config_revision_snapshot INTEGER
+ config_revision_snapshot INTEGER,
+ quota_original_bytes INTEGER NOT NULL DEFAULT 0 CHECK(quota_original_bytes>=0),
+ quota_payload_bytes INTEGER CHECK(quota_payload_bytes>=0)
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state,next_at);
 CREATE INDEX IF NOT EXISTS events_created ON events(created_at);
@@ -64,3 +67,111 @@ CREATE INDEX IF NOT EXISTS delivery_destination_state ON deliveries(destination,
 
 CREATE UNIQUE INDEX IF NOT EXISTS original_fanout ON deliveries(event_id,destination) WHERE parent_delivery_id IS NULL;
 CREATE INDEX IF NOT EXISTS delivery_parent ON deliveries(parent_delivery_id);
+
+CREATE INDEX inbox_due ON events(processing_state,processing_next_at,created_at,id);
+
+CREATE TABLE capacity_global (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ events INTEGER NOT NULL CHECK(events>=0),
+ pending INTEGER NOT NULL CHECK(pending>=0),
+ stored_bytes INTEGER NOT NULL CHECK(stored_bytes>=0)
+);
+
+INSERT INTO capacity_global VALUES(1,0,0,0);
+
+CREATE TABLE capacity_source (
+ source TEXT PRIMARY KEY, events INTEGER NOT NULL CHECK(events>=0)
+);
+
+CREATE TABLE capacity_destination (
+ destination TEXT PRIMARY KEY,
+ deliveries INTEGER NOT NULL CHECK(deliveries>=0),
+ outstanding INTEGER NOT NULL CHECK(outstanding>=0 AND outstanding<=deliveries),
+ stored_bytes INTEGER NOT NULL CHECK(stored_bytes>=0)
+);
+
+CREATE TABLE fanout_receipts (
+ event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+ destination TEXT NOT NULL,
+ PRIMARY KEY(event_id,destination)
+) WITHOUT ROWID;
+
+CREATE TRIGGER quota_event_immutable BEFORE UPDATE OF body,source,id ON events
+ WHEN NEW.body IS NOT OLD.body OR NEW.source IS NOT OLD.source OR NEW.id IS NOT OLD.id
+ BEGIN SELECT RAISE(ABORT,'event payload and identity are immutable'); END;
+
+CREATE TRIGGER quota_event_insert AFTER INSERT ON events BEGIN
+ UPDATE capacity_global SET events=events+1,stored_bytes=stored_bytes+length(NEW.body) WHERE singleton=1;
+ INSERT INTO capacity_source VALUES(NEW.source,1) ON CONFLICT(source) DO UPDATE SET events=events+1;
+END;
+
+CREATE TRIGGER quota_event_delete AFTER DELETE ON events BEGIN
+ UPDATE capacity_global SET events=events-1,stored_bytes=stored_bytes-length(OLD.body) WHERE singleton=1;
+ UPDATE capacity_source SET events=events-1 WHERE source=OLD.source;
+ DELETE FROM capacity_source WHERE source=OLD.source AND events=0;
+END;
+
+CREATE TRIGGER quota_revision_insert AFTER INSERT ON config_revisions BEGIN
+ UPDATE capacity_global SET stored_bytes=stored_bytes+length(CAST(NEW.body AS BLOB)) WHERE singleton=1;
+END;
+
+CREATE TRIGGER quota_revision_delete AFTER DELETE ON config_revisions BEGIN
+ UPDATE capacity_global SET stored_bytes=stored_bytes-length(CAST(OLD.body AS BLOB)) WHERE singleton=1;
+END;
+
+CREATE TRIGGER quota_revision_immutable BEFORE UPDATE ON config_revisions
+ WHEN NEW.revision IS NOT OLD.revision OR NEW.body IS NOT OLD.body
+ BEGIN SELECT RAISE(ABORT,'configuration revision is immutable'); END;
+
+CREATE TRIGGER quota_delivery_immutable BEFORE UPDATE OF id,event_id,destination,destination_snapshot ON deliveries
+ WHEN NEW.id IS NOT OLD.id OR NEW.event_id IS NOT OLD.event_id OR NEW.destination IS NOT OLD.destination OR NEW.destination_snapshot IS NOT OLD.destination_snapshot
+ BEGIN SELECT RAISE(ABORT,'delivery snapshot is immutable'); END;
+
+CREATE TRIGGER quota_payload_insert AFTER INSERT ON delivery_payloads BEGIN
+ UPDATE capacity_global SET stored_bytes=stored_bytes+length(NEW.body) WHERE singleton=1;
+ UPDATE capacity_destination SET stored_bytes=stored_bytes+length(NEW.body)-
+ (SELECT quota_original_bytes FROM deliveries WHERE id=NEW.delivery_id)
+ WHERE destination=(SELECT destination FROM deliveries WHERE id=NEW.delivery_id);
+ UPDATE deliveries SET quota_payload_bytes=length(NEW.body) WHERE id=NEW.delivery_id;
+END;
+
+CREATE TRIGGER quota_payload_delete AFTER DELETE ON delivery_payloads BEGIN
+ UPDATE capacity_global SET stored_bytes=stored_bytes-length(OLD.body) WHERE singleton=1;
+ UPDATE capacity_destination SET stored_bytes=stored_bytes-length(OLD.body)+
+ (SELECT quota_original_bytes FROM deliveries WHERE id=OLD.delivery_id)
+ WHERE destination=(SELECT destination FROM deliveries WHERE id=OLD.delivery_id);
+ UPDATE deliveries SET quota_payload_bytes=NULL WHERE id=OLD.delivery_id;
+END;
+
+CREATE TRIGGER quota_payload_immutable BEFORE UPDATE ON delivery_payloads
+ WHEN NEW.delivery_id IS NOT OLD.delivery_id OR NEW.body IS NOT OLD.body
+ BEGIN SELECT RAISE(ABORT,'delivery payload is immutable'); END;
+
+CREATE TRIGGER quota_delivery_insert AFTER INSERT ON deliveries BEGIN
+ UPDATE deliveries SET quota_original_bytes=(SELECT length(body) FROM events WHERE id=NEW.event_id),
+ quota_payload_bytes=NULL WHERE id=NEW.id;
+ UPDATE capacity_global SET pending=pending+(NEW.state IN ('pending','running')),
+ stored_bytes=stored_bytes+coalesce(length(CAST(NEW.destination_snapshot AS BLOB)),0) WHERE singleton=1;
+ INSERT INTO capacity_destination VALUES(NEW.destination,1,NEW.state IN ('pending','running'),
+ (SELECT quota_original_bytes FROM deliveries WHERE id=NEW.id)+coalesce(length(CAST(NEW.destination_snapshot AS BLOB)),0))
+ ON CONFLICT(destination) DO UPDATE SET deliveries=deliveries+1,
+ outstanding=outstanding+excluded.outstanding,stored_bytes=stored_bytes+excluded.stored_bytes;
+ INSERT INTO fanout_receipts(event_id,destination) SELECT NEW.event_id,NEW.destination
+ WHERE NEW.parent_delivery_id IS NULL ON CONFLICT DO NOTHING;
+END;
+
+CREATE TRIGGER quota_delivery_state AFTER UPDATE OF state ON deliveries
+ WHEN NEW.state<>OLD.state BEGIN
+ UPDATE capacity_global SET pending=pending+(NEW.state IN ('pending','running'))-(OLD.state IN ('pending','running')) WHERE singleton=1;
+ UPDATE capacity_destination SET outstanding=outstanding+(NEW.state IN ('pending','running'))-(OLD.state IN ('pending','running')) WHERE destination=NEW.destination;
+END;
+
+CREATE TRIGGER quota_delivery_delete BEFORE DELETE ON deliveries BEGIN
+ UPDATE capacity_global SET pending=pending-(OLD.state IN ('pending','running')),
+ stored_bytes=stored_bytes-coalesce(length(CAST(OLD.destination_snapshot AS BLOB)),0) WHERE singleton=1;
+ UPDATE capacity_destination SET deliveries=deliveries-1,
+ outstanding=outstanding-(OLD.state IN ('pending','running')),
+ stored_bytes=stored_bytes-coalesce(OLD.quota_payload_bytes,OLD.quota_original_bytes)-coalesce(length(CAST(OLD.destination_snapshot AS BLOB)),0)
+ WHERE destination=OLD.destination;
+ DELETE FROM capacity_destination WHERE destination=OLD.destination AND deliveries=0;
+END;
