@@ -25,6 +25,7 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
             break;
         }
         a.lab.expire();
+        a.egress.expire();
         if let Err(e) = cleanup(&a).await {
             tracing::error!(error=%e,"cleanup failed");
         }
@@ -213,7 +214,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     if a.policy.validate_destination(name, &d).is_err() {
         return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
-    let client = match crate::egress::client(&a.cfg, &d.url).await {
+    let client = match a.egress.client(&a.cfg, &d.url).await {
         Ok(c) => c,
         Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
