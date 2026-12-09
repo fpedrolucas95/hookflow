@@ -2,7 +2,7 @@
 
 Self-hosted webhook gateway and testing playground. Rust, Axum, Tokio and SQLite; embedded browser UI, single process.
 
-**Release candidate, not production-ready. RC4 upgrades RC3 schema version 1 to version 2 transactionally.** Older unversioned databases are rejected, not automatically deleted. Back up before upgrading; RC3 cannot open schema version 2.
+**Release candidate, not production-ready. RC4 upgrades RC3 schema version 1 to version 3 transactionally.** Older unversioned databases are rejected, not automatically deleted. Back up before upgrading; RC3 cannot open schema version 3.
 
 ## Quick start
 
@@ -19,9 +19,9 @@ Use a fresh database path for a new installation, or back up an existing RC3 dat
 ## Features and guarantees
 
 - Authenticated JSON ingress: GitHub, Stripe, Asaas and generic Bearer.
-- Durable inbox, deduplication within retained history, revisioned routing, JSON Pointer filters and mapping, transactional fan-out.
+- Durable inbox, deduplication within retained history, revisioned routing, JSON Pointer filters and mapping, independently admitted, transactional fan-out.
 - At-least-once delivery, retry/backoff, circuit breaker, pause/resume, DLQ, redelivery, immutable destination snapshots.
-- Capacity-blocked events stay pending, retain their configuration revision and become eligible again after 30 seconds. Permanent mapping failures require manual reprocessing. A blocked fan-out is atomic, not partially delivered.
+- Capacity-blocked events stay pending, retain their configuration revision and become eligible again after 30 seconds. Permanent mapping failures require manual reprocessing. Available destinations are admitted independently of saturated destinations; durable receipts prevent duplicate original fan-out even after a delivery is discarded. Partial reprocessing preserves the original configuration revision.
 - Successful and unrouted events are eligible for retention cleanup. Dead deliveries and permanently failed events are retained by default; `failure_retention_days` opts in to bounded deletion of terminal failures.
 - Maintenance runs approximately every minute, removes up to 500 eligible events and prunes up to 500 old operational audit records toward a target of 10,000. These are not hard physical disk limits.
 - Playground: temporary capture URLs, 8 sessions, 30 captures/session, 64 KiB bodies, estimated 4 MiB stored data, 60 requests/min/session, one-hour TTL with active cleanup. Raw query and body may contain sensitive data; use synthetic data only.
@@ -42,15 +42,15 @@ Install cargo-audit and cargo-machete separately. Python 3.11+ and Node.js are r
 
 ## RC4 capacity accounting
 
-Schema version 2 maintains global, source and destination quota counters using SQLite triggers in the same transaction as the originating records. Startup backfills the counters from existing RC3 data. JSON snapshots are charged by UTF-8 bytes; mapped payloads replace the original payload charge per destination, and retained completed deliveries remain charged. The counters are logical quotas, not a physical disk limit. The event body, revision and destination/payload snapshots are immutable.
+Schema version 3 maintains global, source and destination quota counters using SQLite triggers in the same transaction as the originating records. Startup backfills the counters from existing RC3 data. JSON snapshots are charged by UTF-8 bytes; mapped payloads replace the original payload charge per destination, and retained completed deliveries remain charged. The counters are logical quotas, not a physical disk limit. The event body, revision and destination/payload snapshots are immutable.
 
-`destination_pending_limits` and `destination_byte_limits` are optional TOML tables keyed by logical destination. A blocked fan-out remains atomic in RC4's initial implementation.
+`destination_pending_limits` and `destination_byte_limits` are optional TOML tables keyed by logical destination. Active quotas count pending and running deliveries only. Dead and completed deliveries remain charged to retained bytes. DLQ recovery requeues the same delivery, preserving its ID, payload and history; deliberate replay of a successful delivery creates a new record. Shared global quotas still apply to all destinations.
 
 ## Operational limitations
 
-- `max_database_bytes` (256 MiB by default) is a physical admission threshold for database + WAL + SHM, not a strict filesystem quota. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
+- `max_database_bytes` (256 MiB by default) is an admission threshold for live SQLite pages plus WAL + SHM, not a strict filesystem quota. Free-list pages can be reused after retention. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file; for existing databases, physical compaction requires an offline maintenance window and sufficient free disk space. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
 - Scheduler wakes on internal notifications and persisted retry/lease/inbox deadlines, with a bounded idle fallback of 30 seconds. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
-- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Bounded HTTP client reuse is implemented: up to 16 cached origins, 60-second TTL, two idle connections per host, 30-second idle timeout, fresh DNS validation on every attempt. Browser tests, alerting, stronger destination isolation and hardware benchmarks remain pending.
+- Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Bounded HTTP client reuse is implemented: up to 16 cached origins, 60-second TTL, two idle connections per host, 30-second idle timeout, fresh DNS validation on every attempt. Browser tests, alerting, hardware benchmarks and further reliability/performance refinements remain pending.
 - Backup and restore scripts are in deploy/. Never restore over a live database or run two copies of pending deliveries unintentionally.
 - Do not expose the administrative API or Playground publicly without access controls and request limits.
 
