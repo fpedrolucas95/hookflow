@@ -45,10 +45,10 @@ pub fn policy(base: &config::Policy, managed: &Managed) -> anyhow::Result<config
     }
     Ok(p)
 }
-pub async fn load(pool: &sqlx::SqlitePool) -> anyhow::Result<Managed> {
+pub async fn load(pool: &sqlx::SqlitePool, vault: &crate::vault::Vault) -> anyhow::Result<Managed> {
     let body: Option<String> = sqlx::query_scalar("SELECT body FROM managed_settings WHERE singleton=1").fetch_optional(pool).await?;
     Ok(match body {
-        Some(body) => serde_json::from_str(&body)?,
+        Some(body) => serde_json::from_slice(&vault.open_envelope(&body)?)?,
         None => Managed::default(),
     })
 }
@@ -118,12 +118,14 @@ async fn apply(a: App, change: Change) -> ApiResult {
     for body in snapshots {
         let d: config::Destination = serde_json::from_str(&body).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"invalid stored snapshot"))?;
         p.validate_destination("retained",&d).map_err(|_| error(StatusCode::CONFLICT,"setting is required by retained deliveries"))?;
+        validate_signing(&next,"retained",&d).map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY,"invalid retained signing credential"))?;
     }
     for (name,d) in &current.integrations.destinations {
         validate_signing(&next,name,d).map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY,"invalid signing credential"))?;
     }
     let mut tx = a.pool.begin().await?;
-    let body = serde_json::to_string(&next).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid settings"))?;
+    let plaintext = serde_json::to_vec(&next).map_err(|_| error(StatusCode::BAD_REQUEST,"invalid settings"))?;
+    let body = a.vault.seal(&plaintext).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"vault encryption failed"))?;
     sqlx::query("INSERT INTO managed_settings(singleton,body) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET body=excluded.body").bind(body).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO operational_audit(at,action,target) VALUES(?,?,?)").bind(db::now()).bind(action).bind(&target).execute(&mut *tx).await?;
     tx.commit().await?;

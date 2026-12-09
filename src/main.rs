@@ -12,6 +12,8 @@ mod protocol;
 mod resilience;
 mod security;
 mod worker;
+mod vault;
+mod diagnostics;
 
 use axum::{
     body::Bytes,
@@ -36,6 +38,7 @@ pub struct App {
     policy: Arc<tokio::sync::RwLock<config::Policy>>,
     base_policy: Arc<config::Policy>,
     managed: Arc<tokio::sync::RwLock<managed::Managed>>,
+    vault: Arc<vault::Vault>,
     egress: Arc<egress::ClientCache>,
     lab: Arc<playground::Lab>,
     http_slots: Arc<tokio::sync::Semaphore>,
@@ -346,7 +349,9 @@ async fn main() -> anyhow::Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock)?;
     let pool = db::open(&cfg.database).await?;
     let base_policy = Arc::new(config::Policy::from_config(&cfg)?);
-    let managed = managed::load(&pool).await?;
+    let existing: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_settings)").fetch_one(&pool).await?;
+    let vault = Arc::new(vault::Vault::open(&cfg.database, existing != 0)?);
+    let managed = managed::load(&pool, &vault).await?;
     let policy = managed::policy(&base_policy, &managed)?;
     let snapshot = integrations::load(&pool, cfg.seed(), &policy).await?;
     let app = App {
@@ -356,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
         integrations: Arc::new(tokio::sync::RwLock::new(snapshot)),
         policy: Arc::new(tokio::sync::RwLock::new(policy)),
         base_policy,
+        vault,
         managed: Arc::new(tokio::sync::RwLock::new(managed)),
         egress: Arc::new(egress::ClientCache::default()),
         lab: Arc::new(playground::Lab::default()),
@@ -381,6 +387,7 @@ async fn main() -> anyhow::Result<()> {
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
         )
         .route("/admin/managed", get(managed::get).post(managed::change).layer(DefaultBodyLimit::max(16384)))
+        .route("/admin/destination-diagnostic/{name}", post(diagnostics::check))
         .route("/admin/test-event", post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)))
         .route("/admin/destination-control", get(resilience::list))
         .route(
