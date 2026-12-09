@@ -14,7 +14,8 @@ use uuid::Uuid;
 pub const STORED_BYTES: &str = "SELECT stored_bytes FROM capacity_global WHERE singleton=1";
 // Charge each destination for its complete outbound payload, even when the original
 // bytes are shared. Include retained deliveries so completed history is bounded too.
-pub const DESTINATION_BYTES: &str = "SELECT coalesce((SELECT stored_bytes FROM capacity_destination WHERE destination=?),0)";
+pub const DESTINATION_BYTES: &str =
+    "SELECT coalesce((SELECT stored_bytes FROM capacity_destination WHERE destination=?),0)";
 
 pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
     loop {
@@ -75,14 +76,18 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         extra += snapshot.len() as i64 + mapped.as_ref().map_or(0, |b| b.len() as i64);
         targets.push((target, mapped, d.max_attempts, snapshot));
     }
-    let pending: i64 =
-        sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
-            .fetch_one(&mut *tx)
-            .await?;
+    let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+        .fetch_one(&mut *tx)
+        .await?;
     let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
     let mut destination_full = false;
     for (target, mapped, _, snapshot) in &targets {
-        let n:i64=sqlx::query_scalar("SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=?),0)").bind(target).fetch_one(&mut *tx).await?;
+        let n: i64 = sqlx::query_scalar(
+            "SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=?),0)",
+        )
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await?;
         let bytes: i64 = sqlx::query_scalar(DESTINATION_BYTES)
             .bind(target)
             .fetch_one(&mut *tx)
