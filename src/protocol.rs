@@ -64,6 +64,42 @@ pub async fn redeliver(
     let id = uuid::Uuid::new_v4().to_string();
     let now = db::now();
     let mut tx = a.pool.begin().await?;
+    // Dead letters can be recovered in place without duplicating stored bytes.
+    let recovered = sqlx::query("UPDATE deliveries SET state='pending',attempts=0,next_at=?,updated_at=?,last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=? AND state='dead' AND destination_snapshot IS NOT NULL").bind(now).bind(now).bind(&parent).execute(&mut *tx).await?.rows_affected();
+    if recovered != 0 {
+        let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+            .fetch_one(&mut *tx)
+            .await?;
+        let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
+            .bind(&parent)
+            .fetch_one(&mut *tx)
+            .await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT outstanding FROM capacity_destination WHERE destination=?",
+        )
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending > a.cfg.max_pending || active > a.cfg.destination_pending_limit(&name) {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "active delivery capacity exceeded",
+            ));
+        }
+        sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome) VALUES(?,0,?,'manual DLQ recovery')").bind(&parent).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO operational_audit(at,action,target) VALUES(?,'recover_dead',?)")
+            .bind(now)
+            .bind(&parent)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        a.delivery_wake.notify_one();
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"id":parent,"state":"pending","recovered":true})),
+        )
+            .into_response());
+    }
     let n = sqlx::query(include_str!("../sql/redeliver.sql"))
         .bind(&id)
         .bind(now)
