@@ -166,10 +166,12 @@ async fn ingress(
             "disk reserve reached",
         ));
     }
-    let source_count: i64 = sqlx::query_scalar("SELECT coalesce((SELECT events FROM capacity_source WHERE source=?),0)")
-        .bind(&source)
-        .fetch_one(&mut *tx)
-        .await?;
+    let source_count: i64 = sqlx::query_scalar(
+        "SELECT coalesce((SELECT events FROM capacity_source WHERE source=?),0)",
+    )
+    .bind(&source)
+    .fetch_one(&mut *tx)
+    .await?;
     if source_count > a.cfg.max_source_events {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
