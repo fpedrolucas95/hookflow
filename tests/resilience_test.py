@@ -5,10 +5,10 @@ class Resilience(unittest.TestCase):
   self.c=sqlite3.connect(':memory:');self.c.execute('PRAGMA foreign_keys=ON');self.c.executescript((R/'schema.sql').read_text())
   for i,d in [('a','slow'),('b','slow'),('c','fast')]:
    self.c.execute('INSERT INTO events(id,source,external_id,event_type,body,created_at) VALUES(?,?,?,?,?,0)',(i,'s',i,'e',b'{}'))
-   self.c.execute("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at) VALUES(?,?,?,'pending',5,0,0)",(i,i,d))
+   self.c.execute("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,endpoint_key) VALUES(?,?,?,'pending',5,0,0,?)",(i,i,d,d))
  def tearDown(self):self.c.close()
  def claim(self,t):return self.c.execute((R/'sql/claim.sql').read_text(),(t,str(t))).fetchone()
- def failure(self,t,after=0):self.c.execute((R/'sql/circuit_failure.sql').read_text(),('slow',t,after))
+ def failure(self,t,after=0):self.c.execute((R/'sql/circuit_failure.sql').read_text(),('slow',t,after,3,60))
  def test_breaker(self):
   for t in [1,2,3]:self.failure(t)
   self.assertEqual(self.claim(4)[0],'c');self.assertIsNone(self.claim(62));self.assertEqual(self.claim(63)[0],'a');self.assertIsNone(self.claim(64))

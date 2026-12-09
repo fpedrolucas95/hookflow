@@ -33,6 +33,7 @@ pub struct App {
     limits: Arc<limits::Limiter>,
     integrations: Arc<tokio::sync::RwLock<integrations::Snapshot>>,
     policy: Arc<config::Policy>,
+    egress: Arc<egress::ClientCache>,
     lab: Arc<playground::Lab>,
     http_slots: Arc<tokio::sync::Semaphore>,
     inbox_wake: Arc<tokio::sync::Notify>,
@@ -117,7 +118,7 @@ async fn ingress(
             StatusCode::BAD_REQUEST,
             "missing or invalid event type",
         ))?;
-    if !resilience::storage_admits(&a) {
+    if !resilience::disk_ok(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -139,44 +140,49 @@ async fn ingress(
     })?)
     .execute(&mut *tx)
     .await?;
-    let inserted=sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?) ON CONFLICT(source,external_id) DO NOTHING")
-        .bind(&id).bind(&source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?.rows_affected();
-    if inserted == 0 {
-        let existing =
-            sqlx::query("SELECT id,body,event_type FROM events WHERE source=? AND external_id=?")
-                .bind(&source)
-                .bind(external)
-                .fetch_one(&mut *tx)
-                .await?;
-        let old: Vec<u8> = existing.get("body");
-        let old_type: String = existing.get("event_type");
-        let old_id: String = existing.get("id");
-        tx.commit().await?;
-        if old.as_slice() != body.as_ref() || old_type != event_type {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&body);
+    // Expired keys are removed only after the original event has been retained
+    // or deleted; a still-retained event always remains deduplicated.
+    sqlx::query("DELETE FROM deduplication_keys WHERE source=? AND external_id=? AND expires_at<=? AND NOT EXISTS(SELECT 1 FROM events WHERE id=deduplication_keys.event_id)").bind(&source).bind(external).bind(now).execute(&mut *tx).await?;
+    let old: Option<(String, String, Vec<u8>)> = sqlx::query_as("SELECT event_id,event_type,body_hash FROM deduplication_keys WHERE source=? AND external_id=?").bind(&source).bind(external).fetch_optional(&mut *tx).await?;
+    if let Some((old_id, old_type, old_hash)) = old {
+        if old_hash.as_slice() != &digest[..] || old_type != event_type {
             return Err(error(
                 StatusCode::CONFLICT,
                 "event id already used for different content",
             ));
         }
+        tx.commit().await?;
         return Ok((StatusCode::OK, Json(json!({"id":old_id,"duplicate":true}))).into_response());
     }
-    if !resilience::storage_admits(&a) {
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM deduplication_keys")
+        .fetch_one(&mut *tx)
+        .await?;
+    if keys >= a.cfg.max_deduplication_keys {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "deduplication capacity exceeded"));
+    }
+    sqlx::query("INSERT INTO deduplication_keys(source,external_id,event_id,event_type,body_hash,expires_at) VALUES(?,?,?,?,?,?)").bind(&source).bind(external).bind(&id).bind(event_type).bind(&digest[..]).bind(now+a.cfg.deduplication_days*86400).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?)").bind(&id).bind(&source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?;
+    if !resilience::storage_admits(&a, &mut tx).await {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
         ));
     }
-    let source_count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE source=?")
-        .bind(&source)
-        .fetch_one(&mut *tx)
-        .await?;
+    let source_count: i64 = sqlx::query_scalar(
+        "SELECT coalesce((SELECT events FROM capacity_source WHERE source=?),0)",
+    )
+    .bind(&source)
+    .fetch_one(&mut *tx)
+    .await?;
     if source_count > a.cfg.max_source_events {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "source capacity exceeded",
         ));
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+    let count: i64 = sqlx::query_scalar("SELECT events FROM capacity_global WHERE singleton=1")
         .fetch_one(&mut *tx)
         .await?;
     let stored: i64 = sqlx::query_scalar(inbox::STORED_BYTES)
@@ -235,7 +241,7 @@ async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
         .collect();
     let rows=sqlx::query("SELECT d.id,d.event_id,e.source,e.event_type,d.destination,d.state,d.attempts,d.max_attempts,d.next_at,d.last_error,d.updated_at,d.parent_delivery_id,d.config_revision_snapshot FROM deliveries d JOIN events e ON e.id=d.event_id ORDER BY d.updated_at DESC LIMIT 100").fetch_all(&a.pool).await?;
     let deliveries:Vec<Value>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"event_id":r.get::<String,_>("event_id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"destination":r.get::<String,_>("destination"),"state":r.get::<String,_>("state"),"attempts":r.get::<i64,_>("attempts"),"max_attempts":r.get::<i64,_>("max_attempts"),"next_at":r.get::<i64,_>("next_at"),"last_error":r.get::<Option<String>,_>("last_error"),"updated_at":r.get::<i64,_>("updated_at"),"parent_delivery_id":r.get::<Option<String>,_>("parent_delivery_id"),"config_revision":r.get::<Option<i64>,_>("config_revision_snapshot")})).collect();
-    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+    let events: i64 = sqlx::query_scalar("SELECT events FROM capacity_global WHERE singleton=1")
         .fetch_one(&a.pool)
         .await?;
     Ok((
@@ -306,6 +312,7 @@ async fn main() -> anyhow::Result<()> {
         limits: Arc::new(limits::Limiter::new(cfg.requests_per_minute)),
         integrations: Arc::new(tokio::sync::RwLock::new(snapshot)),
         policy,
+        egress: Arc::new(egress::ClientCache::default()),
         lab: Arc::new(playground::Lab::default()),
         http_slots: Arc::new(tokio::sync::Semaphore::new(cfg.max_http_concurrency)),
         inbox_wake: Arc::new(tokio::sync::Notify::new()),
@@ -403,7 +410,15 @@ async fn admit_http(
     let Ok(_permit) = a.http_slots.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "HTTP concurrency exceeded").into_response();
     };
-    next.run(request).await
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(a.cfg.request_timeout_seconds),
+        next.run(request),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => error(StatusCode::REQUEST_TIMEOUT, "request deadline exceeded").into_response(),
+    }
 }
 async fn shutdown() {
     #[cfg(unix)]

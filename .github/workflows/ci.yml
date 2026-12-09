@@ -29,6 +29,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: test -f Cargo.lock
+      - run: bash tests/validate.sh --static-only
       - run: cargo fmt --all -- --check
       - run: cargo check --all-targets --locked
       - run: cargo clippy --all-targets --locked -- -D warnings

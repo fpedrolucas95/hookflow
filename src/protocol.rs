@@ -55,7 +55,7 @@ pub async fn redeliver(
     h: HeaderMap,
 ) -> ApiResult {
     admin(&a, &h)?;
-    if !crate::resilience::storage_admits(&a) {
+    if !crate::resilience::disk_ok(&a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -64,6 +64,42 @@ pub async fn redeliver(
     let id = uuid::Uuid::new_v4().to_string();
     let now = db::now();
     let mut tx = a.pool.begin().await?;
+    // Dead letters can be recovered in place without duplicating stored bytes.
+    let recovered = sqlx::query("UPDATE deliveries SET state='pending',attempts=0,next_at=?,retry_deadline=?+retry_window,updated_at=?,last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=? AND state='dead' AND destination_snapshot IS NOT NULL").bind(now).bind(now).bind(now).bind(&parent).execute(&mut *tx).await?.rows_affected();
+    if recovered != 0 {
+        let pending: i64 =
+            sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await?;
+        let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
+            .bind(&parent)
+            .fetch_one(&mut *tx)
+            .await?;
+        let active: i64 =
+            sqlx::query_scalar("SELECT outstanding FROM capacity_destination WHERE destination=?")
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if pending > a.cfg.max_pending || active > a.cfg.destination_pending_limit(&name) {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "active delivery capacity exceeded",
+            ));
+        }
+        sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome) VALUES(?,0,?,'manual DLQ recovery')").bind(&parent).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO operational_audit(at,action,target) VALUES(?,'recover_dead',?)")
+            .bind(now)
+            .bind(&parent)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        a.delivery_wake.notify_one();
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"id":parent,"state":"pending","recovered":true})),
+        )
+            .into_response());
+    }
     let n = sqlx::query(include_str!("../sql/redeliver.sql"))
         .bind(&id)
         .bind(now)
@@ -75,11 +111,10 @@ pub async fn redeliver(
         return Err(error(StatusCode::CONFLICT, "delivery is not redeliverable"));
     }
     sqlx::query("INSERT INTO delivery_payloads(delivery_id,body) SELECT ?,body FROM delivery_payloads WHERE delivery_id=?").bind(&id).bind(&parent).execute(&mut *tx).await?;
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE state IN ('pending','running')")
-            .fetch_one(&mut *tx)
-            .await?;
-    let destination:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=(SELECT destination FROM deliveries WHERE id=?) AND state IN ('pending','running','dead')").bind(&id).fetch_one(&mut *tx).await?;
+    let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+        .fetch_one(&mut *tx)
+        .await?;
+    let destination:i64=sqlx::query_scalar("SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=(SELECT destination FROM deliveries WHERE id=?)),0)").bind(&id).fetch_one(&mut *tx).await?;
     let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
         .bind(&id)
         .fetch_one(&mut *tx)
@@ -95,7 +130,7 @@ pub async fn redeliver(
         || destination > a.cfg.destination_pending_limit(&name)
         || destination_bytes > a.cfg.destination_byte_limit(&name)
         || stored > a.cfg.max_stored_bytes
-        || !crate::resilience::storage_admits(&a)
+        || !crate::resilience::storage_admits(&a, &mut tx).await
     {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,

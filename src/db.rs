@@ -18,7 +18,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .await?;
     migrate(&pool).await?;
     // Exclusive process lock is acquired before opening the DB.
-    sqlx::query("UPDATE deliveries SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END, next_at=0, lease_token=NULL, lease_until=NULL, last_error='interrupted delivery; outcome unknown' WHERE state='running'").execute(&pool).await?;
+    sqlx::query("UPDATE deliveries SET state=CASE WHEN attempts>=max_attempts OR retry_deadline<=unixepoch() THEN 'dead' ELSE 'pending' END, next_at=0, lease_token=NULL, lease_until=NULL, last_error='interrupted delivery; outcome unknown' WHERE state='running'").execute(&pool).await?;
     Ok(pool)
 }
 pub fn now() -> i64 {
@@ -33,27 +33,21 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version > 1 {
-        anyhow::bail!("database schema is newer than this HookFlow binary");
-    }
     if version == 0 {
         let existing: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_one(&mut *tx)
         .await?;
-        if existing != 0 {
-            anyhow::bail!("unversioned database; RC3 requires a new database path");
-        }
+        anyhow::ensure!(existing == 0, "use a new HookFlow database path");
         sqlx::raw_sql(include_str!("../schema.sql"))
             .execute(&mut *tx)
             .await?;
-        sqlx::raw_sql(include_str!("../migrations/0001_rc3.sql"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("PRAGMA user_version = 1")
-            .execute(&mut *tx)
-            .await?;
+    } else {
+        anyhow::ensure!(
+            version == 7,
+            "unsupported HookFlow schema; use a new database path"
+        );
     }
     tx.commit().await?;
     Ok(())

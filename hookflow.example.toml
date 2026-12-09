@@ -8,7 +8,7 @@ retention_days = 7
 # Opt in only if terminal failure deletion is acceptable:
 # failure_retention_days = 30
 max_http_concurrency = 16
-max_database_bytes = 268435456 # admission threshold, not filesystem quota
+max_database_bytes = 268435456 # live SQLite pages + WAL/SHM admission threshold, not filesystem quota
 workers = 4
 requests_per_minute = 120
 max_stored_bytes = 67108864

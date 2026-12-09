@@ -10,7 +10,7 @@ pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
         }
         let delay = match process(&a).await {
             Ok(true) => Duration::from_millis(10),
-            Ok(false) => Duration::from_secs(5),
+            Ok(false) => next_wait(&a).await.unwrap_or(Duration::from_secs(5)),
             Err(e) => {
                 tracing::error!(error=%e,"worker database error");
                 Duration::from_secs(2)
@@ -25,6 +25,7 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
             break;
         }
         a.lab.expire();
+        a.egress.expire();
         if let Err(e) = cleanup(&a).await {
             tracing::error!(error=%e,"cleanup failed");
         }
@@ -35,6 +36,7 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
     let cutoff = db::now() - a.cfg.retention_days * 86400;
     // Keep dead letters until replay; prune successful and unrouted events only.
     sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;
+    sqlx::query("DELETE FROM deduplication_keys WHERE (source,external_id) IN (SELECT source,external_id FROM deduplication_keys k WHERE expires_at<=? AND NOT EXISTS(SELECT 1 FROM events e WHERE e.id=k.event_id) ORDER BY expires_at LIMIT 500)").bind(db::now()).execute(&a.pool).await?;
     // Keep the newest 10,000 operational records; remove at most 500 per pass.
     sqlx::query("DELETE FROM operational_audit WHERE id IN (SELECT id FROM operational_audit WHERE id < (SELECT id FROM operational_audit ORDER BY id DESC LIMIT 1 OFFSET 9999) ORDER BY id LIMIT 500)").execute(&a.pool).await?;
     sqlx::query("DELETE FROM config_revisions WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.config_revision=config_revisions.revision) AND revision!=(SELECT revision FROM integration_config WHERE singleton=1)").execute(&a.pool).await?;
@@ -52,15 +54,22 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
     ] {
         sqlx::query(sql).bind(&names).execute(&a.pool).await?;
     }
+    sqlx::query("DELETE FROM endpoint_circuit WHERE NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.endpoint_key=endpoint_circuit.endpoint_key) AND open_until<=?").bind(db::now()).execute(&a.pool).await?;
     // Reclaim reusable WAL disk space; never VACUUM in the worker loop.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&a.pool)
         .await?;
     Ok(())
 }
+// The next due time includes retry deadlines, circuit reopening and expired leases.
+async fn next_wait(a: &App) -> anyhow::Result<Duration> {
+    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT CASE WHEN attempts>=max_attempts THEN 0 ELSE retry_deadline END AS due FROM deliveries WHERE state='pending' UNION ALL SELECT max(d.next_at,coalesce(ec.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination LEFT JOIN endpoint_circuit ec ON ec.endpoint_key=d.endpoint_key WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
+    let seconds = due.map_or(30, |at| (at - db::now()).clamp(1, 30));
+    Ok(Duration::from_secs(seconds as u64))
+}
 async fn process(a: &App) -> anyhow::Result<bool> {
     let now = db::now();
-    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND (c.paused=1 OR c.open_until>?1)) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
+    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND (d.retry_deadline<=?1 OR d.attempts>=d.max_attempts)) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND c.paused=1) AND NOT EXISTS(SELECT 1 FROM endpoint_circuit ec WHERE ec.endpoint_key=d.endpoint_key AND ec.open_until>?1) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
     if available == 0 {
         return Ok(false);
     }
@@ -70,6 +79,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE deliveries SET state='dead',updated_at=?,last_error='retry window expired' WHERE id IN (SELECT id FROM deliveries WHERE state='pending' AND (retry_deadline<=? OR attempts>=max_attempts) LIMIT 500)").bind(now).bind(now).execute(&mut *tx).await?;
     let row = sqlx::query(include_str!("../sql/claim.sql"))
         .bind(now)
         .bind(&token)
@@ -89,6 +99,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
 async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Result<()> {
     let event_id: String = r.get("event_id");
     let dest: String = r.get("destination");
+    let endpoint: String = r.get("endpoint_key");
     let attempts: i64 = r.get("attempts");
     let max: i64 = r.get("max_attempts");
     let e=sqlx::query("SELECT e.source,e.event_type,coalesce(p.body,e.body) AS body FROM events e LEFT JOIN delivery_payloads p ON p.delivery_id=? WHERE e.id=?").bind(id).bind(&event_id).fetch_one(&a.pool).await?;
@@ -109,6 +120,7 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
             name: &dest,
             snapshot: snapshot.as_deref(),
             id,
+            attempt_id: &r.get::<String, _>("lease_token"),
             event_id: &event_id,
             source: &source,
             kind: &kind,
@@ -119,14 +131,15 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let attempt = attempts;
     let now = db::now();
+    let delay = retry_delay(attempt, retry_after, r.get("retry_base"), r.get("retry_cap"));
+    let deadline: i64 = r.get("retry_deadline");
     let state = if ok {
         "delivered"
-    } else if retry && attempt < max {
+    } else if retry && attempt < max && now + delay < deadline {
         "pending"
     } else {
         "dead"
     };
-    let delay = retry_delay(attempt, retry_after);
     let token: String = r.get("lease_token");
     let mut tx = a.pool.begin().await?;
     let n = sqlx::query(include_str!("../sql/finish.sql"))
@@ -144,19 +157,21 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
         return Ok(());
     }
     sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome,success,duration_ms,http_status) VALUES(?,?,?,?,?,?,?)").bind(id).bind(attempt).bind(now).bind(&message).bind(ok).bind(duration_ms).bind(http_status).execute(&mut *tx).await?;
-    if ok || !retry {
-        sqlx::query("INSERT INTO destination_control(destination,failures,open_until) VALUES(?,0,0) ON CONFLICT(destination) DO UPDATE SET failures=0,open_until=0").bind(&dest).execute(&mut *tx).await?;
-    } else {
+    if ok {
+        sqlx::query("INSERT INTO endpoint_circuit(endpoint_key,failures,open_until) VALUES(?,0,0) ON CONFLICT(endpoint_key) DO UPDATE SET failures=0,open_until=0").bind(&endpoint).execute(&mut *tx).await?;
+    } else if retry {
         sqlx::query(include_str!("../sql/circuit_failure.sql"))
-            .bind(&dest)
+            .bind(&endpoint)
             .bind(now)
             .bind(retry_after.unwrap_or(0).clamp(0, 86400))
+            .bind(a.cfg.circuit_failure_threshold)
+            .bind(a.cfg.circuit_cooldown_seconds)
             .execute(&mut *tx)
             .await?;
     }
     tx.commit().await?;
     a.delivery_wake.notify_one();
-    if ok {
+    if state != "pending" {
         a.inbox_wake.notify_one();
     }
     tracing::info!(delivery=%id,state,attempt,"delivery result");
@@ -166,6 +181,7 @@ struct DeliveryRequest<'a> {
     name: &'a str,
     snapshot: Option<&'a str>,
     id: &'a str,
+    attempt_id: &'a str,
     event_id: &'a str,
     source: &'a str,
     kind: &'a str,
@@ -196,6 +212,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         name,
         snapshot,
         id,
+        attempt_id,
         event_id,
         source,
         kind,
@@ -207,7 +224,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     if a.policy.validate_destination(name, &d).is_err() {
         return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
-    let client = match crate::egress::client(&a.cfg, &d.url).await {
+    let client = match a.egress.client(&a.cfg, &d.url).await {
         Ok(c) => c,
         Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
@@ -225,6 +242,8 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         .post(&d.url)
         .header("content-type", "application/json")
         .header("x-hookflow-delivery-id", id)
+        .header("x-hookflow-message-id", id)
+        .header("x-hookflow-attempt-id", attempt_id)
         .header("x-hookflow-event-id", event_id)
         .header("x-hookflow-source", source)
         .header("x-hookflow-event-type", kind)
@@ -243,13 +262,26 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         }
     }
     match request.send().await {
-        Ok(r) => {
+        Ok(mut r) => {
             let status = r.status();
             let retry_after = r
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| crate::protocol::retry_after(v, std::time::SystemTime::now()));
+            // Drain small responses to enable reuse; never collect an unbounded body.
+            if r.content_length().is_none_or(|n| n <= 65536) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut bytes = 0usize;
+                    while let Ok(Some(chunk)) = r.chunk().await {
+                        bytes = bytes.saturating_add(chunk.len());
+                        if bytes > 65536 {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
             DeliveryOutcome {
                 ok: status.is_success(),
                 retry: status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
@@ -269,26 +301,20 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     }
 }
 
-fn retry_delay(attempt: i64, retry_after: Option<i64>) -> i64 {
-    let base = match attempt {
-        1 => 10,
-        2 => 60,
-        3 => 300,
-        4 => 900,
-        5 => 3600,
-        6 => 14400,
-        _ => 28800,
-    };
-    let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (base / 5) / 255;
-    (base + jitter).max(retry_after.unwrap_or(0).min(86400))
+fn retry_delay(attempt: i64, retry_after: Option<i64>, base: i64, cap: i64) -> i64 {
+    let shift = attempt.saturating_sub(1).clamp(0, 20) as u32;
+    let delay = base.saturating_mul(1i64 << shift).min(cap);
+    let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (delay / 5) / 255;
+    (delay + jitter).min(cap).max(retry_after.unwrap_or(0).min(86400))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn retry_floor() {
-        assert!(retry_delay(1, None) >= 10);
-        assert!(retry_delay(2, Some(120)) >= 120);
-        assert!(retry_delay(7, None) >= 28800);
+        assert!(retry_delay(1, None, 10, 28800) >= 10);
+        assert!(retry_delay(2, Some(120), 10, 28800) >= 120);
+        assert!(retry_delay(20, None, 10, 28800) == 28800);
     }
 }

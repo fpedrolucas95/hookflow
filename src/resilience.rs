@@ -8,6 +8,15 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
+pub fn endpoint_key(name: &str, url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    digest.update(url.as_bytes());
+    hex::encode(digest.finalize())
+}
+
 pub fn disk_ok(a: &App) -> bool {
     let parent = a
         .cfg
@@ -17,11 +26,19 @@ pub fn disk_ok(a: &App) -> bool {
         .unwrap_or(std::path::Path::new("."));
     fs2::available_space(parent).is_ok_and(|n| n >= a.cfg.min_free_bytes)
 }
-pub fn storage_admits(a: &App) -> bool {
+// Account for reusable SQLite pages instead of treating the file high-water
+// mark as live data. The filesystem free-space reserve remains independent.
+pub async fn storage_admits(a: &App, conn: &mut sqlx::SqliteConnection) -> bool {
     if !disk_ok(a) {
         return false;
     }
-    let bytes = ["", "-wal", "-shm"].iter().try_fold(0u64, |sum, suffix| {
+    let used: Result<i64, _> = sqlx::query_scalar(
+        "SELECT (p.page_count-f.freelist_count)*s.page_size FROM pragma_page_count p,pragma_freelist_count f,pragma_page_size s",
+    )
+    .fetch_one(conn)
+    .await;
+    let Ok(used) = used else { return false };
+    let sidecars = ["-wal", "-shm"].iter().try_fold(0u64, |sum, suffix| {
         let mut path = a.cfg.database.as_os_str().to_os_string();
         path.push(suffix);
         match std::fs::metadata(path) {
@@ -30,21 +47,17 @@ pub fn storage_admits(a: &App) -> bool {
             Err(_) => None,
         }
     });
-    bytes.is_some_and(|n| n < a.cfg.max_database_bytes)
+    sidecars.is_some_and(|n| n.saturating_add(used.max(0) as u64) < a.cfg.max_database_bytes)
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
     let now = db::now();
-    let names: Vec<String> = a
-        .integrations
-        .read()
-        .await
-        .integrations
-        .destinations
-        .keys()
-        .cloned()
+    let current = a.integrations.read().await;
+    let names: std::collections::HashMap<String, String> = current.integrations.destinations.iter()
+        .map(|(name, d)| (name.clone(), endpoint_key(name, &d.url)))
         .collect();
-    let rows=sqlx::query("SELECT n.destination,coalesce(c.paused,0) AS paused,coalesce(c.failures,0) AS failures,coalesce(c.open_until,0) AS open_until FROM (SELECT destination FROM destination_control UNION SELECT destination FROM deliveries UNION SELECT value AS destination FROM json_each(?)) n LEFT JOIN destination_control c ON c.destination=n.destination ORDER BY n.destination").bind(serde_json::to_string(&names).unwrap_or_else(|_|"[]".into())).fetch_all(&a.pool).await?;
+    drop(current);
+    let rows=sqlx::query("SELECT n.destination,coalesce(c.paused,0) AS paused,coalesce(ec.failures,0) AS failures,coalesce(ec.open_until,0) AS open_until FROM (SELECT destination FROM destination_control UNION SELECT destination FROM deliveries UNION SELECT key AS destination FROM json_each(?)) n LEFT JOIN destination_control c ON c.destination=n.destination LEFT JOIN endpoint_circuit ec ON ec.endpoint_key=(SELECT value FROM json_each(?) WHERE key=n.destination) ORDER BY n.destination").bind(serde_json::to_string(&names).unwrap_or_else(|_|"{}".into())).bind(serde_json::to_string(&names).unwrap_or_else(|_|"{}".into())).fetch_all(&a.pool).await?;
     let items:Vec<_>=rows.iter().map(|r|{let until:i64=r.get("open_until");json!({"destination":r.get::<String,_>("destination"),"paused":r.get::<bool,_>("paused"),"failures":r.get::<i64,_>("failures"),"open_until":until,"circuit":if until>now {"open"}else if until>0 {"half_open"}else{"closed"}})}).collect();
     Ok((
         [("cache-control", "no-store")],
