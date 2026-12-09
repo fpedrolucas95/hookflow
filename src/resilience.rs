@@ -53,7 +53,10 @@ pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
     let now = db::now();
     let current = a.integrations.read().await;
-    let names: std::collections::HashMap<String, String> = current.integrations.destinations.iter()
+    let names: std::collections::HashMap<String, String> = current
+        .integrations
+        .destinations
+        .iter()
         .map(|(name, d)| (name.clone(), endpoint_key(name, &d.url)))
         .collect();
     drop(current);

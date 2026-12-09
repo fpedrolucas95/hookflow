@@ -219,9 +219,19 @@ impl Config {
                 bail!("invalid destination byte limit");
             }
         }
-        if c.admin_origin.is_empty() { c.admin_origin = format!("http://localhost:{}",c.listen.port()); }
+        if c.admin_origin.is_empty() {
+            c.admin_origin = format!("http://localhost:{}", c.listen.port());
+        }
         let parsed = reqwest::Url::parse(&c.admin_origin)?;
-        anyhow::ensure!(parsed.origin().ascii_serialization() == c.admin_origin && parsed.username().is_empty() && parsed.password().is_none() && (parsed.scheme()=="https" || (parsed.scheme()=="http" && matches!(parsed.host_str(),Some("localhost"|"127.0.0.1"|"[::1]")))), "admin_origin must be an HTTPS origin or local HTTP origin");
+        anyhow::ensure!(
+            parsed.origin().ascii_serialization() == c.admin_origin
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && (parsed.scheme() == "https"
+                    || (parsed.scheme() == "http"
+                        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))),
+            "admin_origin must be an HTTPS origin or local HTTP origin"
+        );
         secret(&c.admin_token_env)?;
         let policy = Policy::from_config(&c)?;
         policy.validate(&c.seed())?;
@@ -382,9 +392,12 @@ impl Policy {
         if !(1..=20).contains(&d.max_attempts) {
             bail!("destination {name}: invalid max_attempts");
         }
-        if d.retry_window_seconds.is_some_and(|n| !(1..=604800).contains(&n))
-            || d.retry_base_seconds.is_some_and(|n| !(1..=3600).contains(&n))
-            || d.retry_cap_seconds.is_some_and(|n| !(3600..=86400).contains(&n))
+        if d.retry_window_seconds
+            .is_some_and(|n| !(1..=604800).contains(&n))
+            || d.retry_base_seconds
+                .is_some_and(|n| !(1..=3600).contains(&n))
+            || d.retry_cap_seconds
+                .is_some_and(|n| !(3600..=86400).contains(&n))
         {
             bail!("destination {name}: invalid retry policy");
         }
@@ -401,7 +414,9 @@ impl Policy {
             if d.bearer_env.as_ref() == Some(env) {
                 bail!("destination {name}: signing and bearer credentials must differ");
             }
-            if !env.starts_with("HF_MANAGED_") { crate::protocol::signing_key(&secret(env)?)?; }
+            if !env.starts_with("HF_MANAGED_") {
+                crate::protocol::signing_key(&secret(env)?)?;
+            }
         }
         Ok(())
     }

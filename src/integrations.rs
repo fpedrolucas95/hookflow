@@ -68,8 +68,11 @@ async fn apply(a: App, next: Snapshot) -> ApiResult {
     {
         let managed = a.managed.read().await;
         for (name, d) in &next.integrations.destinations {
-            if crate::managed::validate_signing(&managed,name,d).is_err() {
-                return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"invalid signing credential"));
+            if crate::managed::validate_signing(&managed, name, d).is_err() {
+                return Err(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid signing credential",
+                ));
             }
         }
     }

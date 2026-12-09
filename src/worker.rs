@@ -33,7 +33,10 @@ pub async fn maintenance(a: App, mut stop: watch::Receiver<bool>) {
     }
 }
 async fn cleanup(a: &App) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM admin_sessions WHERE expires_at<=?").bind(db::now()).execute(&a.pool).await?;
+    sqlx::query("DELETE FROM admin_sessions WHERE expires_at<=?")
+        .bind(db::now())
+        .execute(&a.pool)
+        .await?;
     let cutoff = db::now() - a.cfg.retention_days * 86400;
     // Keep dead letters until replay; prune successful and unrouted events only.
     sqlx::query("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.processing_state='processed' AND e.created_at<? AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.event_id=e.id AND (d.state!='delivered' OR d.updated_at>=?)) LIMIT 500)").bind(cutoff).bind(cutoff).execute(&a.pool).await?;
@@ -132,7 +135,12 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let attempt = attempts;
     let now = db::now();
-    let delay = retry_delay(attempt, retry_after, r.get("retry_base"), r.get("retry_cap"));
+    let delay = retry_delay(
+        attempt,
+        retry_after,
+        r.get("retry_base"),
+        r.get("retry_cap"),
+    );
     let deadline: i64 = r.get("retry_deadline");
     let state = if ok {
         "delivered"
@@ -223,7 +231,12 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         return DeliveryOutcome::failure(false, "missing destination snapshot");
     };
     let managed = a.managed.read().await;
-    if a.policy.read().await.validate_destination(name, &d).is_err() {
+    if a.policy
+        .read()
+        .await
+        .validate_destination(name, &d)
+        .is_err()
+    {
         return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
     let client = match a.egress.client(&a.cfg, &d.url).await {
@@ -231,7 +244,8 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
     let signature = if let Some(env) = &d.signing_env {
-        match crate::managed::resolve(&managed,env).and_then(|s| crate::protocol::signing_key(&s)) {
+        match crate::managed::resolve(&managed, env).and_then(|s| crate::protocol::signing_key(&s))
+        {
             Ok(key) => Some(crate::protocol::sign(&key, id, db::now(), &body)),
             Err(_) => {
                 return DeliveryOutcome::failure(false, "destination signing key unavailable")
@@ -258,7 +272,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
             .header("webhook-signature", signature);
     }
     if let Some(env) = &d.bearer_env {
-        match crate::managed::resolve(&managed,env) {
+        match crate::managed::resolve(&managed, env) {
             Ok(s) => request = request.bearer_auth(s),
             Err(_) => return DeliveryOutcome::failure(false, "destination credential unavailable"),
         }
@@ -308,7 +322,9 @@ fn retry_delay(attempt: i64, retry_after: Option<i64>, base: i64, cap: i64) -> i
     let shift = attempt.saturating_sub(1).clamp(0, 20) as u32;
     let delay = base.saturating_mul(1i64 << shift).min(cap);
     let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (delay / 5) / 255;
-    (delay + jitter).min(cap).max(retry_after.unwrap_or(0).min(86400))
+    (delay + jitter)
+        .min(cap)
+        .max(retry_after.unwrap_or(0).min(86400))
 }
 
 #[cfg(test)]

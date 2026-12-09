@@ -44,7 +44,9 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *tx)
             .await?;
     } else if version == 9 {
-        sqlx::raw_sql(include_str!("../sql/auth_schema.sql")).execute(&mut *tx).await?;
+        sqlx::raw_sql(include_str!("../sql/auth_schema.sql"))
+            .execute(&mut *tx)
+            .await?;
     } else {
         anyhow::ensure!(
             version == 10,

@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod db;
+mod diagnostics;
 mod egress;
 mod engine;
 mod inbox;
@@ -12,9 +13,8 @@ mod playground;
 mod protocol;
 mod resilience;
 mod security;
-mod worker;
 mod vault;
-mod diagnostics;
+mod worker;
 
 use axum::{
     body::Bytes,
@@ -128,7 +128,10 @@ async fn test_event(State(a): State<App>, h: HeaderMap, Json(req): Json<TestEven
     admin(&a, &h)?;
     let snapshot = a.integrations.read().await;
     if snapshot.revision != req.revision {
-        return Err(error(StatusCode::CONFLICT, "configuration revision changed; reload before testing"));
+        return Err(error(
+            StatusCode::CONFLICT,
+            "configuration revision changed; reload before testing",
+        ));
     }
     if !snapshot.integrations.sources.contains_key(&req.source) {
         return Err(error(StatusCode::NOT_FOUND, "unknown source"));
@@ -139,7 +142,15 @@ async fn test_event(State(a): State<App>, h: HeaderMap, Json(req): Json<TestEven
         return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "payload too large"));
     }
     let external = format!("hookflow-test-{}", Uuid::new_v4());
-    admit_event(&a, &snapshot, &req.source, Some(&external), Some(&req.event), Bytes::from(body)).await
+    admit_event(
+        &a,
+        &snapshot,
+        &req.source,
+        Some(&external),
+        Some(&req.event),
+        Bytes::from(body),
+    )
+    .await
 }
 
 async fn admit_event(
@@ -207,7 +218,10 @@ async fn admit_event(
         .fetch_one(&mut *tx)
         .await?;
     if keys >= a.cfg.max_deduplication_keys {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "deduplication capacity exceeded"));
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deduplication capacity exceeded",
+        ));
     }
     sqlx::query("INSERT INTO deduplication_keys(source,external_id,event_id,event_type,body_hash,expires_at) VALUES(?,?,?,?,?,?)").bind(source).bind(external).bind(&id).bind(event_type).bind(&digest[..]).bind(now+a.cfg.deduplication_days*86400).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?)").bind(&id).bind(source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?;
@@ -352,7 +366,9 @@ async fn main() -> anyhow::Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock)?;
     let pool = db::open(&cfg.database).await?;
     let base_policy = Arc::new(config::Policy::from_config(&cfg)?);
-    let existing: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_settings)").fetch_one(&pool).await?;
+    let existing: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_settings)")
+        .fetch_one(&pool)
+        .await?;
     let vault = Arc::new(vault::Vault::open(&cfg.database, existing != 0)?);
     let managed = managed::load(&pool, &vault).await?;
     let policy = managed::policy(&base_policy, &managed)?;
@@ -388,19 +404,42 @@ async fn main() -> anyhow::Result<()> {
         .route("/style.css", get(css))
         .route("/health", get(health))
         .route("/admin/auth/status", get(auth::status))
-        .route("/admin/auth/login", post(auth::login).layer(DefaultBodyLimit::max(4096)))
+        .route(
+            "/admin/auth/login",
+            post(auth::login).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/admin/auth/logout", post(auth::logout))
-        .route("/admin/auth/password", post(auth::change_password).layer(DefaultBodyLimit::max(4096)))
+        .route(
+            "/admin/auth/password",
+            post(auth::change_password).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/admin/auth/sessions", get(auth::sessions))
-        .route("/admin/auth/sessions/{id}", axum::routing::delete(auth::revoke))
+        .route(
+            "/admin/auth/sessions/{id}",
+            axum::routing::delete(auth::revoke),
+        )
         .route(
             "/hooks/{source}",
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
         )
-        .route("/admin/managed", get(managed::get).post(managed::change).layer(DefaultBodyLimit::max(16384)))
-        .route("/admin/provision", post(managed::provision).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 262144)))
-        .route("/admin/destination-diagnostic/{name}", post(diagnostics::check))
-        .route("/admin/test-event", post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)))
+        .route(
+            "/admin/managed",
+            get(managed::get)
+                .post(managed::change)
+                .layer(DefaultBodyLimit::max(16384)),
+        )
+        .route(
+            "/admin/provision",
+            post(managed::provision).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 262144)),
+        )
+        .route(
+            "/admin/destination-diagnostic/{name}",
+            post(diagnostics::check),
+        )
+        .route(
+            "/admin/test-event",
+            post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)),
+        )
         .route("/admin/destination-control", get(resilience::list))
         .route(
             "/admin/destination-control/{name}",
@@ -449,7 +488,10 @@ async fn main() -> anyhow::Result<()> {
             get(playground::read).delete(playground::remove),
         )
         .route("/admin/playground/{id}/{rid}", get(playground::detail))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), auth::middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            auth::middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             admit_http,
