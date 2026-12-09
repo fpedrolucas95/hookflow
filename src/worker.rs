@@ -116,6 +116,7 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
             name: &dest,
             snapshot: snapshot.as_deref(),
             id,
+            attempt_id: &r.get::<String, _>("lease_token"),
             event_id: &event_id,
             source: &source,
             kind: &kind,
@@ -151,9 +152,9 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
         return Ok(());
     }
     sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome,success,duration_ms,http_status) VALUES(?,?,?,?,?,?,?)").bind(id).bind(attempt).bind(now).bind(&message).bind(ok).bind(duration_ms).bind(http_status).execute(&mut *tx).await?;
-    if ok || !retry {
+    if ok {
         sqlx::query("INSERT INTO destination_control(destination,failures,open_until) VALUES(?,0,0) ON CONFLICT(destination) DO UPDATE SET failures=0,open_until=0").bind(&dest).execute(&mut *tx).await?;
-    } else {
+    } else if retry {
         sqlx::query(include_str!("../sql/circuit_failure.sql"))
             .bind(&dest)
             .bind(now)
@@ -173,6 +174,7 @@ struct DeliveryRequest<'a> {
     name: &'a str,
     snapshot: Option<&'a str>,
     id: &'a str,
+    attempt_id: &'a str,
     event_id: &'a str,
     source: &'a str,
     kind: &'a str,
@@ -203,6 +205,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         name,
         snapshot,
         id,
+        attempt_id,
         event_id,
         source,
         kind,
@@ -232,6 +235,8 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         .post(&d.url)
         .header("content-type", "application/json")
         .header("x-hookflow-delivery-id", id)
+        .header("x-hookflow-message-id", id)
+        .header("x-hookflow-attempt-id", attempt_id)
         .header("x-hookflow-event-id", event_id)
         .header("x-hookflow-source", source)
         .header("x-hookflow-event-type", kind)
@@ -250,13 +255,26 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         }
     }
     match request.send().await {
-        Ok(r) => {
+        Ok(mut r) => {
             let status = r.status();
             let retry_after = r
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| crate::protocol::retry_after(v, std::time::SystemTime::now()));
+            // Drain small responses to enable reuse; never collect an unbounded body.
+            if r.content_length().is_none_or(|n| n <= 65536) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut bytes = 0usize;
+                    while let Ok(Some(chunk)) = r.chunk().await {
+                        bytes = bytes.saturating_add(chunk.len());
+                        if bytes > 65536 {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
             DeliveryOutcome {
                 ok: status.is_success(),
                 retry: status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429),
