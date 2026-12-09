@@ -77,12 +77,15 @@ impl ClientCache {
             if host.contains(':') {
                 return Err(denied());
             }
-            tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, port)))
-                .await
-                .map_err(|_| transient())?
-                .map_err(|_| transient())?
-                .filter(|a| a.is_ipv4())
-                .collect()
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| transient())?
+            .map_err(|_| transient())?
+            .filter(|a| a.is_ipv4())
+            .collect()
         };
         self.validated_client(origin, host, addresses, allowed)
     }
