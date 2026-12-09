@@ -29,6 +29,18 @@ pub struct Config {
     pub allowed_private_targets: HashMap<String, Vec<std::net::IpAddr>>,
     pub max_events: i64,
     pub retention_days: i64,
+    #[serde(default = "default_dedup_days")]
+    pub deduplication_days: i64,
+    #[serde(default = "default_dedup_limit")]
+    pub max_deduplication_keys: i64,
+    #[serde(default = "default_retry_base")]
+    pub retry_base_seconds: i64,
+    #[serde(default = "default_retry_cap")]
+    pub retry_cap_seconds: i64,
+    #[serde(default = "default_circuit_threshold")]
+    pub circuit_failure_threshold: i64,
+    #[serde(default = "default_circuit_cooldown")]
+    pub circuit_cooldown_seconds: i64,
     /// Opt-in retention for terminal failures; absent means retain indefinitely.
     pub failure_retention_days: Option<i64>,
     #[serde(default = "default_http_concurrency")]
@@ -90,6 +102,24 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping: Option<crate::engine::Mapping>,
 }
+fn default_dedup_days() -> i64 {
+    30
+}
+fn default_dedup_limit() -> i64 {
+    100000
+}
+fn default_retry_base() -> i64 {
+    10
+}
+fn default_retry_cap() -> i64 {
+    28800
+}
+fn default_circuit_threshold() -> i64 {
+    3
+}
+fn default_circuit_cooldown() -> i64 {
+    60
+}
 fn default_physical_bytes() -> u64 {
     256 * 1024 * 1024
 }
@@ -131,6 +161,12 @@ impl Config {
             || !(1..=100000).contains(&c.max_pending)
             || !(1..=100000).contains(&c.max_events)
             || !(1..=365).contains(&c.retention_days)
+            || !(1..=365).contains(&c.deduplication_days)
+            || !(1..=1000000).contains(&c.max_deduplication_keys)
+            || !(1..=3600).contains(&c.retry_base_seconds)
+            || !(c.retry_base_seconds..=86400).contains(&c.retry_cap_seconds)
+            || !(1..=100).contains(&c.circuit_failure_threshold)
+            || !(1..=86400).contains(&c.circuit_cooldown_seconds)
             || c.failure_retention_days
                 .is_some_and(|days| !(1..=365).contains(&days))
             || !(1..=128).contains(&c.max_http_concurrency)
