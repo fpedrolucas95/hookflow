@@ -17,6 +17,7 @@ class CapacityTest(unittest.TestCase):
     def migrate(self):
         self.db.commit()
         self.db.executescript("BEGIN;\n"+(ROOT/"migrations/0002_rc4_capacity.sql").read_text()+"\nPRAGMA user_version=2; COMMIT;")
+        self.db.executescript((ROOT/"migrations/0003_rc4_isolation.sql").read_text())
         self.reconcile()
 
     def reconcile(self):
@@ -31,7 +32,7 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(q("SELECT source,events FROM capacity_source ORDER BY source").fetchall(),
                          q("SELECT source,count(*) FROM events GROUP BY source ORDER BY source").fetchall())
         self.assertEqual(q("SELECT destination,deliveries,outstanding,stored_bytes FROM capacity_destination ORDER BY destination").fetchall(),
-                         q("""SELECT d.destination,count(*),sum(d.state IN ('pending','running','dead')),
+                         q("""SELECT d.destination,count(*),sum(d.state IN ('pending','running')),
                             sum(length(coalesce(p.body,e.body))+coalesce(length(CAST(d.destination_snapshot AS BLOB)),0))
                             FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN delivery_payloads p ON p.delivery_id=d.id
                             GROUP BY d.destination ORDER BY d.destination""").fetchall())
@@ -98,6 +99,38 @@ class CapacityTest(unittest.TestCase):
         self.db.execute("INSERT INTO config_revisions VALUES(1,'{}') ON CONFLICT DO NOTHING")
         self.db.execute("INSERT INTO config_revisions VALUES(1,'{}') ON CONFLICT DO NOTHING")
         self.reconcile()
+
+    def test_randomized_transactions(self):
+        import random
+        rng = random.Random(421)
+        self.migrate()
+        for i in range(250):
+            self.db.execute("SAVEPOINT mutation")
+            events = [r[0] for r in self.db.execute("SELECT id FROM events")]
+            deliveries = [r[0] for r in self.db.execute("SELECT id FROM deliveries")]
+            action = rng.randrange(6)
+            if action == 0 or not events:
+                self.event(f"event-{i}", f"source-{i % 3}")
+            elif action == 1 or not deliveries:
+                event = rng.choice(events)
+                dest = f"dest-{i % 5}"
+                self.delivery(f"delivery-{i}", event, dest, parent="random-replay")
+                if rng.randrange(2):
+                    self.payload(f"delivery-{i}", rng.randbytes(rng.randrange(1, 512)))
+            elif action == 2:
+                self.db.execute("UPDATE deliveries SET state=? WHERE id=?",
+                                (rng.choice(("pending","running","delivered","dead")), rng.choice(deliveries)))
+            elif action == 3:
+                self.db.execute("DELETE FROM deliveries WHERE id=?", (rng.choice(deliveries),))
+            elif action == 4:
+                self.db.execute("DELETE FROM events WHERE id=?", (rng.choice(events),))
+            else:
+                self.db.execute("DELETE FROM delivery_payloads WHERE delivery_id=?", (rng.choice(deliveries),))
+            self.reconcile()
+            if rng.randrange(4) == 0:
+                self.db.execute("ROLLBACK TO mutation")
+            self.db.execute("RELEASE mutation")
+            self.reconcile()
 
     def test_immutable_payloads(self):
         self.migrate()
