@@ -62,13 +62,13 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
 }
 // The next due time includes retry deadlines, circuit reopening and expired leases.
 async fn next_wait(a: &App) -> anyhow::Result<Duration> {
-    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT max(d.next_at,coalesce(c.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
+    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT retry_deadline AS due FROM deliveries WHERE state='pending' UNION ALL SELECT max(d.next_at,coalesce(c.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
     let seconds = due.map_or(30, |at| (at - db::now()).clamp(1, 30));
     Ok(Duration::from_secs(seconds as u64))
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
     let now = db::now();
-    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND (c.paused=1 OR c.open_until>?1)) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
+    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.retry_deadline<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND (c.paused=1 OR c.open_until>?1)) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
     if available == 0 {
         return Ok(false);
     }
@@ -78,6 +78,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE deliveries SET state='dead',updated_at=?,last_error='retry window expired' WHERE id IN (SELECT id FROM deliveries WHERE state='pending' AND retry_deadline<=? LIMIT 500)").bind(now).bind(now).execute(&mut *tx).await?;
     let row = sqlx::query(include_str!("../sql/claim.sql"))
         .bind(now)
         .bind(&token)
@@ -128,14 +129,15 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let attempt = attempts;
     let now = db::now();
+    let delay = retry_delay(attempt, retry_after, r.get("retry_base"), r.get("retry_cap"));
+    let deadline: i64 = r.get("retry_deadline");
     let state = if ok {
         "delivered"
-    } else if retry && attempt < max {
+    } else if retry && attempt < max && now + delay < deadline {
         "pending"
     } else {
         "dead"
     };
-    let delay = retry_delay(attempt, retry_after, a.cfg.retry_base_seconds, a.cfg.retry_cap_seconds);
     let token: String = r.get("lease_token");
     let mut tx = a.pool.begin().await?;
     let n = sqlx::query(include_str!("../sql/finish.sql"))
@@ -167,7 +169,7 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     }
     tx.commit().await?;
     a.delivery_wake.notify_one();
-    if ok {
+    if state != "pending" {
         a.inbox_wake.notify_one();
     }
     tracing::info!(delivery=%id,state,attempt,"delivery result");
