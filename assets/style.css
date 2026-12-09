@@ -205,8 +205,8 @@ aside {
   background: var(--paper-2);
 }
 aside > .brand { padding: 0 var(--s-2); }
-nav { display: grid; gap: 2px; }
-nav button {
+aside nav { display: grid; gap: 2px; }
+aside nav button {
   justify-content: flex-start;
   min-height: 34px;
   padding: 0 var(--s-2);
@@ -216,10 +216,10 @@ nav button {
   text-align: left;
   font-weight: 500;
 }
-nav button:hover { background: var(--sunken); color: var(--ink); }
-nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+aside nav button:hover { background: var(--sunken); color: var(--ink); }
+aside nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .nav-label { padding: 0 var(--s-2); font-size: var(--t-xs); font-weight: 500; color: var(--muted); }
-nav .nav-label { margin: var(--s-4) 0 var(--s-1); }
+aside nav .nav-label { margin: var(--s-4) 0 var(--s-1); }
 aside > .nav-label { margin-bottom: calc(var(--s-5) * -1 + var(--s-1)); }
 .side-bottom {
   margin-top: auto;
@@ -272,8 +272,9 @@ header { display: flex; justify-content: space-between; align-items: center; gap
 
 /* Surfaces */
 .panel { margin-bottom: var(--s-4); border: 1px solid var(--rule); border-radius: var(--r-surface); background: var(--surface); overflow: hidden; }
-.panel-head { display: flex; justify-content: space-between; align-items: center; gap: var(--s-3); min-height: 56px; padding: var(--s-2) var(--s-2) var(--s-2) var(--s-5); border-bottom: 1px solid var(--rule); }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: var(--s-3); min-height: 56px; padding: var(--s-2) var(--s-5); border-bottom: 1px solid var(--rule); }
 .panel-head h2 { font-size: var(--t-md); font-weight: 650; }
+.panel-head > span { font-size: var(--t-sm); }
 .panel-body { padding: var(--s-5); }
 .panel-body > :first-child { margin-top: 0; }
 .panel-body > :last-child { margin-bottom: 0; }
@@ -312,6 +313,9 @@ tbody tr:hover td { background: var(--paper-2); }
 td small { display: block; margin-top: 2px; font-size: var(--t-xs); color: var(--muted); }
 td .inline { justify-content: flex-end; }
 td:last-child:has(> button, > .inline) { text-align: right; width: 1%; }
+/* Tables with an action column share one column grid, so stacked panels line up */
+table:has(th:last-child:empty) th:first-child, table:has(th:nth-child(2):last-child) th:first-child { width: 40%; }
+table:has(th:last-child:empty) th:last-child { width: 1%; }
 .empty { padding: var(--s-7) var(--s-5); text-align: center; color: var(--muted); }
 
 .tag {
@@ -485,6 +489,7 @@ details > :last-child:not(summary) { margin-bottom: var(--s-4); }
 .lab-inspector h2 { margin-bottom: var(--s-3); font-family: var(--mono); }
 .lab-inspector pre { max-height: 55vh; }
 
+
 @media (max-width: 60rem) {
   #shell { display: block; }
   aside {
@@ -499,9 +504,9 @@ details > :last-child:not(summary) { margin-bottom: var(--s-4); }
     border-bottom: 1px solid var(--rule);
   }
   aside > .brand { padding: 0; }
-  nav { grid-column: 1 / -1; grid-row: 2; display: flex; gap: var(--s-1); margin: 0 calc(var(--s-4) * -1); padding: 0 var(--s-4) var(--s-2); overflow-x: auto; scrollbar-width: none; }
-  aside > .nav-label, nav .nav-label { display: none; }
-  nav button { flex: none; min-height: 40px; padding: 0 var(--s-3); }
+  aside nav { grid-column: 1 / -1; grid-row: 2; display: flex; gap: var(--s-1); margin: 0 calc(var(--s-4) * -1); padding: 0 var(--s-4) var(--s-2); overflow-x: auto; scrollbar-width: none; }
+  aside > .nav-label, aside nav .nav-label { display: none; }
+  aside nav button { flex: none; min-height: 40px; padding: 0 var(--s-3); }
   .side-bottom { grid-column: 2; grid-row: 1; margin: 0; padding: 0; border: 0; }
   main { padding: var(--s-5) var(--s-4) var(--s-7); }
   header { flex-wrap: wrap; align-items: flex-start; }
@@ -509,7 +514,8 @@ details > :last-child:not(summary) { margin-bottom: var(--s-4); }
   .metric:nth-child(3) { border-left: 0; }
   .metric:nth-child(n + 3) { border-top: 1px solid var(--rule); }
   .metric { padding: var(--s-4); }
-  .panel-head { flex-wrap: wrap; padding-left: var(--s-4); }
+  .panel-head { padding-left: var(--s-4); padding-right: var(--s-4); }
+  .panel-head > :not(h2) { flex: none; }
   .panel-body { padding: var(--s-4); }
   .panel-body > .filters:first-child { margin: calc(var(--s-4) * -1) calc(var(--s-4) * -1) 0; padding: var(--s-3) var(--s-4); }
   .panel-body > .filters:first-child + div { margin: 0 calc(var(--s-4) * -1) calc(var(--s-4) * -1); }
@@ -524,6 +530,25 @@ details > :last-child:not(summary) { margin-bottom: var(--s-4); }
   .kv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .kv dd { margin-bottom: var(--s-2); }
   .login-card { padding: var(--s-5); }
+  /* Tables restack: each row a labelled block, its actions in view */
+  .scroll table, .scroll tbody, .scroll tr, .scroll td { display: block; width: auto; }
+  .scroll table { white-space: normal; }
+  .scroll thead { display: none; }
+  .scroll tr { display: grid; grid-template-columns: minmax(96px, 38%) minmax(0, 1fr); gap: var(--s-1) var(--s-3); padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--rule); }
+  .scroll tbody tr:last-child { border-bottom: 0; }
+  .scroll td { display: contents; }
+  .scroll td, .scroll td:first-child, .scroll td[data-label=""] { padding: 0; border: 0; }
+  .scroll td > * { justify-self: start; }
+  .scroll td:first-child { margin-bottom: var(--s-1); }
+  .scroll td::before { content: attr(data-label); color: var(--muted); font-size: var(--t-sm); }
+  .scroll td > *, .scroll td { overflow-wrap: anywhere; }
+  .scroll td:first-child::before { content: none; }
+  .scroll td:first-child { display: block; grid-column: 1 / -1; font-weight: 600; }
+  .scroll td[data-label=""] { display: block; grid-column: 1 / -1; }
+  .scroll td[data-label=""]::before { content: none; }
+  .scroll td[data-label=""]:empty { display: none; }
+  .scroll td[data-label=""] .inline { justify-content: flex-start; }
+  tbody tr:hover td { background: transparent; }
 }
 
 @media (pointer: coarse) {
@@ -532,7 +557,7 @@ details > :last-child:not(summary) { margin-bottom: var(--s-4); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  button, nav button, .tabs button, summary, tbody tr td, .link {
+  button, .tabs button, summary, tbody tr td, .link {
     transition: background-color var(--dur-micro) ease-out, color var(--dur-micro) ease-out, border-color var(--dur-micro) ease-out, text-decoration-color var(--dur-micro) ease-out;
   }
   .loading span { animation: pulse 1.2s ease-in-out infinite alternate; }
