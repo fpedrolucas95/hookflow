@@ -1,3 +1,4 @@
+mod auth;
 mod config;
 mod db;
 mod egress;
@@ -32,6 +33,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct App {
     cfg: Arc<Config>,
+    auth_gate: Arc<auth::Gate>,
+    auth_lock: Arc<tokio::sync::Mutex<()>>,
     pool: SqlitePool,
     limits: Arc<limits::Limiter>,
     integrations: Arc<tokio::sync::RwLock<integrations::Snapshot>>,
@@ -356,6 +359,8 @@ async fn main() -> anyhow::Result<()> {
     let snapshot = integrations::load(&pool, cfg.seed(), &policy).await?;
     let app = App {
         cfg: cfg.clone(),
+        auth_gate: Arc::new(auth::Gate::default()),
+        auth_lock: Arc::new(tokio::sync::Mutex::new(())),
         pool,
         limits: Arc::new(limits::Limiter::new(cfg.requests_per_minute)),
         integrations: Arc::new(tokio::sync::RwLock::new(snapshot)),
@@ -382,6 +387,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/app.js", get(js))
         .route("/style.css", get(css))
         .route("/health", get(health))
+        .route("/admin/auth/status", get(auth::status))
+        .route("/admin/auth/login", post(auth::login).layer(DefaultBodyLimit::max(4096)))
+        .route("/admin/auth/logout", post(auth::logout))
+        .route("/admin/auth/password", post(auth::change_password).layer(DefaultBodyLimit::max(4096)))
+        .route("/admin/auth/sessions", get(auth::sessions))
+        .route("/admin/auth/sessions/{id}", axum::routing::delete(auth::revoke))
         .route(
             "/hooks/{source}",
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
@@ -438,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
             get(playground::read).delete(playground::remove),
         )
         .route("/admin/playground/{id}/{rid}", get(playground::detail))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), auth::middleware))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             admit_http,
