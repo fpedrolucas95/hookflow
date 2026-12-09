@@ -1,8 +1,8 @@
-# HookFlow — 1.0.0-rc.3
+# HookFlow — 1.0.0-rc.4
 
 Self-hosted webhook gateway and testing playground. Rust, Axum, Tokio and SQLite; embedded browser UI, single process.
 
-**Release candidate, not production-ready. RC3 requires a new database path.** Older unversioned databases are rejected, not automatically deleted. Do not downgrade a database initialized by RC3.
+**Release candidate, not production-ready. RC4 upgrades RC3 schema version 1 to version 2 transactionally.** Older unversioned databases are rejected, not automatically deleted. Back up before upgrading; RC3 cannot open schema version 2.
 
 ## Quick start
 
@@ -14,7 +14,7 @@ export HOOKFLOW_PERSONAL_SECRET="$(openssl rand -hex 32)"
 ./target/release/hookflow hookflow.toml
 ```
 
-Use a fresh database path in hookflow.toml. Open http://127.0.0.1:8080 and enter the admin token. The sample destination expects a local receiver on port 9090.
+Use a fresh database path for a new installation, or back up an existing RC3 database before upgrading. Open http://127.0.0.1:8080 and enter the admin token. The sample destination expects a local receiver on port 9090.
 
 ## Features and guarantees
 
@@ -38,12 +38,18 @@ cargo machete
 bash tests/validate.sh
 ```
 
-Install cargo-audit and cargo-machete separately. Python 3.11+ and Node.js are required for validation. CI targets Linux x86-64 and ARM64. RC3 must pass the pipeline before promotion; actual UniTV benchmarks and deployment remain pending.
+Install cargo-audit and cargo-machete separately. Python 3.11+ and Node.js are required for validation. CI targets Linux x86-64 and ARM64. RC4 must pass the pipeline before promotion; actual UniTV benchmarks and deployment remain pending.
+
+## RC4 capacity accounting
+
+Schema version 2 maintains global, source and destination quota counters using SQLite triggers in the same transaction as the originating records. Startup backfills the counters from existing RC3 data. JSON snapshots are charged by UTF-8 bytes; mapped payloads replace the original payload charge per destination, and retained completed deliveries remain charged. The counters are logical quotas, not a physical disk limit. The event body, revision and destination/payload snapshots are immutable.
+
+`destination_pending_limits` and `destination_byte_limits` are optional TOML tables keyed by logical destination. A blocked fan-out remains atomic in RC4's initial implementation.
 
 ## Operational limitations
 
 - `max_database_bytes` (256 MiB by default) is a physical admission threshold for database + WAL + SHM, not a strict filesystem quota. In-flight and maintenance writes can exceed it; use an OS volume quota with sufficient headroom if a hard cap is required. WAL checkpointing runs periodically; deleting rows does not shrink the main SQLite file. Dead deliveries and permanently failed events can exhaust quotas; operator intervention may still be required.
-- Scheduler wakes on internal notifications and falls back to polling after five seconds when idle. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
+- Scheduler wakes on internal notifications and persisted retry/lease/inbox deadlines, with a bounded idle fallback of 30 seconds. HTTP handlers are limited by `max_http_concurrency` (16 by default) before body extraction; reverse-proxy connection limits and timeouts are still necessary.
 - Scheduled backup rotation defaults to 14 copies (`HOOKFLOW_BACKUP_KEEP`); rotation follows validated backup creation. Client reuse, browser tests, alerting, stronger destination isolation and hardware benchmarks remain pending.
 - Backup and restore scripts are in deploy/. Never restore over a live database or run two copies of pending deliveries unintentionally.
 - Do not expose the administrative API or Playground publicly without access controls and request limits.
