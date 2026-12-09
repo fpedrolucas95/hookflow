@@ -11,10 +11,10 @@ use sqlx::Row;
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
-pub const STORED_BYTES:&str="SELECT (SELECT coalesce(sum(length(body)),0) FROM events)+(SELECT coalesce(sum(length(body)),0) FROM delivery_payloads)+(SELECT coalesce(sum(length(body)),0) FROM config_revisions)+(SELECT coalesce(sum(length(destination_snapshot)),0) FROM deliveries)";
+pub const STORED_BYTES: &str = "SELECT stored_bytes FROM capacity_global WHERE singleton=1";
 // Charge each destination for its complete outbound payload, even when the original
 // bytes are shared. Include retained deliveries so completed history is bounded too.
-pub const DESTINATION_BYTES: &str = "SELECT coalesce(sum(length(coalesce(p.body,e.body))+coalesce(length(d.destination_snapshot),0)),0) FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN delivery_payloads p ON p.delivery_id=d.id WHERE d.destination=?";
+pub const DESTINATION_BYTES: &str = "SELECT coalesce((SELECT stored_bytes FROM capacity_destination WHERE destination=?),0)";
 
 pub async fn run(a: App, mut stop: watch::Receiver<bool>) {
     loop {
@@ -76,13 +76,13 @@ async fn process(a: &App) -> anyhow::Result<bool> {
         targets.push((target, mapped, d.max_attempts, snapshot));
     }
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE state IN ('pending','running')")
+        sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
             .fetch_one(&mut *tx)
             .await?;
     let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
     let mut destination_full = false;
     for (target, mapped, _, snapshot) in &targets {
-        let n:i64=sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE destination=? AND state IN ('pending','running','dead')").bind(target).fetch_one(&mut *tx).await?;
+        let n:i64=sqlx::query_scalar("SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=?),0)").bind(target).fetch_one(&mut *tx).await?;
         let bytes: i64 = sqlx::query_scalar(DESTINATION_BYTES)
             .bind(target)
             .fetch_one(&mut *tx)
