@@ -15,7 +15,6 @@ class SchedulerTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.executescript((ROOT / "schema.sql").read_text())
-        self.db.executescript((ROOT / "migrations/0001_rc3.sql").read_text())
         self.db.execute("INSERT INTO events(id,source,external_id,event_type,body,created_at) VALUES('e','s','x','test',X'7B7D',1)")
         self.worker = scheduler_sql("src/worker.rs")
         self.inbox = scheduler_sql("src/inbox.rs")
