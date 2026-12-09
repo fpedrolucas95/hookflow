@@ -8,7 +8,7 @@ class Resilience(unittest.TestCase):
    self.c.execute("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at) VALUES(?,?,?,'pending',5,0,0)",(i,i,d))
  def tearDown(self):self.c.close()
  def claim(self,t):return self.c.execute((R/'sql/claim.sql').read_text(),(t,str(t))).fetchone()
- def failure(self,t,after=0):self.c.execute((R/'sql/circuit_failure.sql').read_text(),('slow',t,after))
+ def failure(self,t,after=0):self.c.execute((R/'sql/circuit_failure.sql').read_text(),('slow',t,after,3,60))
  def test_breaker(self):
   for t in [1,2,3]:self.failure(t)
   self.assertEqual(self.claim(4)[0],'c');self.assertIsNone(self.claim(62));self.assertEqual(self.claim(63)[0],'a');self.assertIsNone(self.claim(64))
