@@ -166,7 +166,7 @@ async fn ingress(
             "disk reserve reached",
         ));
     }
-    let source_count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE source=?")
+    let source_count: i64 = sqlx::query_scalar("SELECT coalesce((SELECT events FROM capacity_source WHERE source=?),0)")
         .bind(&source)
         .fetch_one(&mut *tx)
         .await?;
@@ -176,7 +176,7 @@ async fn ingress(
             "source capacity exceeded",
         ));
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+    let count: i64 = sqlx::query_scalar("SELECT events FROM capacity_global WHERE singleton=1")
         .fetch_one(&mut *tx)
         .await?;
     let stored: i64 = sqlx::query_scalar(inbox::STORED_BYTES)
@@ -235,7 +235,7 @@ async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
         .collect();
     let rows=sqlx::query("SELECT d.id,d.event_id,e.source,e.event_type,d.destination,d.state,d.attempts,d.max_attempts,d.next_at,d.last_error,d.updated_at,d.parent_delivery_id,d.config_revision_snapshot FROM deliveries d JOIN events e ON e.id=d.event_id ORDER BY d.updated_at DESC LIMIT 100").fetch_all(&a.pool).await?;
     let deliveries:Vec<Value>=rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"event_id":r.get::<String,_>("event_id"),"source":r.get::<String,_>("source"),"event":r.get::<String,_>("event_type"),"destination":r.get::<String,_>("destination"),"state":r.get::<String,_>("state"),"attempts":r.get::<i64,_>("attempts"),"max_attempts":r.get::<i64,_>("max_attempts"),"next_at":r.get::<i64,_>("next_at"),"last_error":r.get::<Option<String>,_>("last_error"),"updated_at":r.get::<i64,_>("updated_at"),"parent_delivery_id":r.get::<Option<String>,_>("parent_delivery_id"),"config_revision":r.get::<Option<i64>,_>("config_revision_snapshot")})).collect();
-    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+    let events: i64 = sqlx::query_scalar("SELECT events FROM capacity_global WHERE singleton=1")
         .fetch_one(&a.pool)
         .await?;
     Ok((
