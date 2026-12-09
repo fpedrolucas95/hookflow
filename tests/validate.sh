@@ -10,5 +10,6 @@ command -v cargo >/dev/null || { echo 'Cargo missing: release gate failed' >&2; 
 cargo test --locked
 cargo build --release --locked
 python3 tests/smoke.py
+python3 tests/p0_smoke.py
 python3 tests/crash_test.py
 python3 tests/playground_test.py --isolated
