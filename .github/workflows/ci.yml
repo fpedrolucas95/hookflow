@@ -49,3 +49,79 @@ jobs:
       - run: cargo install cargo-machete --locked --version 0.10.1
       - run: cargo audit --deny warnings
       - run: cargo machete
+
+  release:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [test, dependency-audit]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: hookflow-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $tag already exists; keeping published assets immutable."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.exists == 'false'
+        with:
+          name: hookflow-${{ github.sha }}-X64
+          path: artifacts/x86_64
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.exists == 'false'
+        with:
+          name: hookflow-${{ github.sha }}-ARM64
+          path: artifacts/aarch64
+      - name: Package validated binaries
+        if: steps.version.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            binary="artifacts/$arch/target/release/hookflow"
+            test -s "$binary"
+            file "$binary"
+            case "$arch" in
+              x86_64) readelf -h "$binary" | grep -E 'Machine:.*X86-64' ;;
+              aarch64) readelf -h "$binary" | grep -E 'Machine:.*AArch64' ;;
+            esac
+            install -m 0755 "$binary" "dist/hookflow-linux-$arch"
+          done
+          (cd dist && sha256sum hookflow-linux-x86_64 hookflow-linux-aarch64 > SHA256SUMS)
+      - name: Publish GitHub Release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then exit 0; fi
+          # Never reuse a tag that points to a different source revision.
+          existing="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[] | select(.ref == ("refs/tags/" + env.TAG)) | .object.sha')"
+          if [[ -n "$existing" ]]; then
+            actual="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+            [[ "$actual" == "$GITHUB_SHA" ]]
+          fi
+          args=(--title "HookFlow $TAG" --target "$GITHUB_SHA" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then args+=(--prerelease --latest=false); else args+=(--latest); fi
+          gh release create "$TAG" dist/hookflow-linux-x86_64 dist/hookflow-linux-aarch64 dist/SHA256SUMS "${args[@]}"
