@@ -83,9 +83,6 @@ async fn ingress(
     if !security::authenticate(s.kind, &secret, &h, &body, db::now()) {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid authentication"));
     }
-    if !a.limits.allow(&source) {
-        return Err(error(StatusCode::TOO_MANY_REQUESTS, "source rate exceeded"));
-    }
     let payload: Value = serde_json::from_slice(&body)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid JSON"))?;
     let (external, event_type) = match s.kind {
@@ -106,6 +103,47 @@ async fn ingress(
             security::header(&h, "x-event-type"),
         ),
     };
+    admit_event(&a, &snapshot, &source, external, event_type, body).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestEvent {
+    source: String,
+    event: String,
+    payload: Value,
+    revision: i64,
+}
+
+async fn test_event(State(a): State<App>, h: HeaderMap, Json(req): Json<TestEvent>) -> ApiResult {
+    admin(&a, &h)?;
+    let snapshot = a.integrations.read().await;
+    if snapshot.revision != req.revision {
+        return Err(error(StatusCode::CONFLICT, "configuration revision changed; reload before testing"));
+    }
+    if !snapshot.integrations.sources.contains_key(&req.source) {
+        return Err(error(StatusCode::NOT_FOUND, "unknown source"));
+    }
+    let body = serde_json::to_vec(&req.payload)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid payload"))?;
+    if body.len() > a.cfg.max_payload_bytes {
+        return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "payload too large"));
+    }
+    let external = format!("hookflow-test-{}", Uuid::new_v4());
+    admit_event(&a, &snapshot, &req.source, Some(&external), Some(&req.event), Bytes::from(body)).await
+}
+
+async fn admit_event(
+    a: &App,
+    snapshot: &integrations::Snapshot,
+    source: &str,
+    external: Option<&str>,
+    event_type: Option<&str>,
+    body: Bytes,
+) -> ApiResult {
+    if !a.limits.allow(source) {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, "source rate exceeded"));
+    }
     let external = external
         .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
         .ok_or(error(
@@ -118,7 +156,7 @@ async fn ingress(
             StatusCode::BAD_REQUEST,
             "missing or invalid event type",
         ))?;
-    if !resilience::disk_ok(&a) {
+    if !resilience::disk_ok(a) {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -144,8 +182,8 @@ async fn ingress(
     let digest = sha2::Sha256::digest(&body);
     // Expired keys are removed only after the original event has been retained
     // or deleted; a still-retained event always remains deduplicated.
-    sqlx::query("DELETE FROM deduplication_keys WHERE source=? AND external_id=? AND expires_at<=? AND NOT EXISTS(SELECT 1 FROM events WHERE id=deduplication_keys.event_id)").bind(&source).bind(external).bind(now).execute(&mut *tx).await?;
-    let old: Option<(String, String, Vec<u8>)> = sqlx::query_as("SELECT event_id,event_type,body_hash FROM deduplication_keys WHERE source=? AND external_id=?").bind(&source).bind(external).fetch_optional(&mut *tx).await?;
+    sqlx::query("DELETE FROM deduplication_keys WHERE source=? AND external_id=? AND expires_at<=? AND NOT EXISTS(SELECT 1 FROM events WHERE id=deduplication_keys.event_id)").bind(source).bind(external).bind(now).execute(&mut *tx).await?;
+    let old: Option<(String, String, Vec<u8>)> = sqlx::query_as("SELECT event_id,event_type,body_hash FROM deduplication_keys WHERE source=? AND external_id=?").bind(source).bind(external).fetch_optional(&mut *tx).await?;
     if let Some((old_id, old_type, old_hash)) = old {
         if old_hash.as_slice() != &digest[..] || old_type != event_type {
             return Err(error(
@@ -162,9 +200,9 @@ async fn ingress(
     if keys >= a.cfg.max_deduplication_keys {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, "deduplication capacity exceeded"));
     }
-    sqlx::query("INSERT INTO deduplication_keys(source,external_id,event_id,event_type,body_hash,expires_at) VALUES(?,?,?,?,?,?)").bind(&source).bind(external).bind(&id).bind(event_type).bind(&digest[..]).bind(now+a.cfg.deduplication_days*86400).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?)").bind(&id).bind(&source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?;
-    if !resilience::storage_admits(&a, &mut tx).await {
+    sqlx::query("INSERT INTO deduplication_keys(source,external_id,event_id,event_type,body_hash,expires_at) VALUES(?,?,?,?,?,?)").bind(source).bind(external).bind(&id).bind(event_type).bind(&digest[..]).bind(now+a.cfg.deduplication_days*86400).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?)").bind(&id).bind(source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?;
+    if !resilience::storage_admits(a, &mut tx).await {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "disk reserve reached",
@@ -173,7 +211,7 @@ async fn ingress(
     let source_count: i64 = sqlx::query_scalar(
         "SELECT coalesce((SELECT events FROM capacity_source WHERE source=?),0)",
     )
-    .bind(&source)
+    .bind(source)
     .fetch_one(&mut *tx)
     .await?;
     if source_count > a.cfg.max_source_events {
@@ -335,6 +373,7 @@ async fn main() -> anyhow::Result<()> {
             "/hooks/{source}",
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
         )
+        .route("/admin/test-event", post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)))
         .route("/admin/destination-control", get(resilience::list))
         .route(
             "/admin/destination-control/{name}",
