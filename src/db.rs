@@ -18,7 +18,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .await?;
     migrate(&pool).await?;
     // Exclusive process lock is acquired before opening the DB.
-    sqlx::query("UPDATE deliveries SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END, next_at=0, lease_token=NULL, lease_until=NULL, last_error='interrupted delivery; outcome unknown' WHERE state='running'").execute(&pool).await?;
+    sqlx::query("UPDATE deliveries SET state=CASE WHEN attempts>=max_attempts OR retry_deadline<=unixepoch() THEN 'dead' ELSE 'pending' END, next_at=0, lease_token=NULL, lease_until=NULL, last_error='interrupted delivery; outcome unknown' WHERE state='running'").execute(&pool).await?;
     Ok(pool)
 }
 pub fn now() -> i64 {
@@ -45,7 +45,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             .await?;
     } else {
         anyhow::ensure!(
-            version == 5,
+            version == 6,
             "unsupported HookFlow schema; use a new database path"
         );
     }
