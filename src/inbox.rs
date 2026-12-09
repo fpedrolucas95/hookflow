@@ -111,7 +111,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(&target)
             || pending >= a.cfg.max_pending
             || stored.saturating_add(extra) > a.cfg.max_stored_bytes
-            || !crate::resilience::disk_ok(a)
+            || !crate::resilience::storage_admits(a, &mut tx).await
         {
             deferred = true;
             continue;
@@ -164,7 +164,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
     })?)
     .execute(&mut *tx)
     .await?;
-    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=? WHERE id=? AND processing_state='failed' AND NOT EXISTS(SELECT 1 FROM fanout_receipts WHERE event_id=events.id)").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
+    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=CASE WHEN EXISTS(SELECT 1 FROM fanout_receipts WHERE event_id=events.id) THEN config_revision ELSE ? END WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(error(StatusCode::CONFLICT, "event is not failed"));
     }
