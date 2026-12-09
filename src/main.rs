@@ -140,27 +140,30 @@ async fn ingress(
     })?)
     .execute(&mut *tx)
     .await?;
-    let inserted=sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?) ON CONFLICT(source,external_id) DO NOTHING")
-        .bind(&id).bind(&source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?.rows_affected();
-    if inserted == 0 {
-        let existing =
-            sqlx::query("SELECT id,body,event_type FROM events WHERE source=? AND external_id=?")
-                .bind(&source)
-                .bind(external)
-                .fetch_one(&mut *tx)
-                .await?;
-        let old: Vec<u8> = existing.get("body");
-        let old_type: String = existing.get("event_type");
-        let old_id: String = existing.get("id");
-        tx.commit().await?;
-        if old.as_slice() != body.as_ref() || old_type != event_type {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&body);
+    // Expired keys are removed only after the original event has been retained
+    // or deleted; a still-retained event always remains deduplicated.
+    sqlx::query("DELETE FROM deduplication_keys WHERE source=? AND external_id=? AND expires_at<=? AND NOT EXISTS(SELECT 1 FROM events WHERE id=deduplication_keys.event_id)").bind(&source).bind(external).bind(now).execute(&mut *tx).await?;
+    let old: Option<(String, String, Vec<u8>)> = sqlx::query_as("SELECT event_id,event_type,body_hash FROM deduplication_keys WHERE source=? AND external_id=?").bind(&source).bind(external).fetch_optional(&mut *tx).await?;
+    if let Some((old_id, old_type, old_hash)) = old {
+        if old_hash.as_slice() != &digest[..] || old_type != event_type {
             return Err(error(
                 StatusCode::CONFLICT,
                 "event id already used for different content",
             ));
         }
+        tx.commit().await?;
         return Ok((StatusCode::OK, Json(json!({"id":old_id,"duplicate":true}))).into_response());
     }
+    let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM deduplication_keys")
+        .fetch_one(&mut *tx)
+        .await?;
+    if keys >= a.cfg.max_deduplication_keys {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "deduplication capacity exceeded"));
+    }
+    sqlx::query("INSERT INTO deduplication_keys(source,external_id,event_id,event_type,body_hash,expires_at) VALUES(?,?,?,?,?,?)").bind(&source).bind(external).bind(&id).bind(event_type).bind(&digest[..]).bind(now+a.cfg.deduplication_days*86400).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO events(id,source,external_id,event_type,body,created_at,processing_state,config_revision) VALUES(?,?,?,?,?,?,'pending',?)").bind(&id).bind(&source).bind(external).bind(event_type).bind(body.as_ref()).bind(now).bind(snapshot.revision).execute(&mut *tx).await?;
     if !resilience::storage_admits(&a, &mut tx).await {
         return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
