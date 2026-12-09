@@ -75,10 +75,9 @@ pub async fn redeliver(
         return Err(error(StatusCode::CONFLICT, "delivery is not redeliverable"));
     }
     sqlx::query("INSERT INTO delivery_payloads(delivery_id,body) SELECT ?,body FROM delivery_payloads WHERE delivery_id=?").bind(&id).bind(&parent).execute(&mut *tx).await?;
-    let pending: i64 =
-        sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
-            .fetch_one(&mut *tx)
-            .await?;
+    let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+        .fetch_one(&mut *tx)
+        .await?;
     let destination:i64=sqlx::query_scalar("SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=(SELECT destination FROM deliveries WHERE id=?)),0)").bind(&id).fetch_one(&mut *tx).await?;
     let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
         .bind(&id)
