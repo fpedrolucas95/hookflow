@@ -33,7 +33,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version > 2 {
+    if version > 3 {
         anyhow::bail!("database schema is newer than this HookFlow binary");
     }
     if version == 0 {
@@ -60,6 +60,14 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *tx)
             .await?;
         sqlx::query("PRAGMA user_version = 2")
+            .execute(&mut *tx)
+            .await?;
+    }
+    if version < 3 {
+        sqlx::raw_sql(include_str!("../migrations/0003_rc4_isolation.sql"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("PRAGMA user_version = 3")
             .execute(&mut *tx)
             .await?;
     }
