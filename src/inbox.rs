@@ -65,65 +65,59 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             return Ok(true);
         }
     };
-    let mut targets = Vec::new();
-    let mut extra = 0i64;
+    // Persist admitted destinations independently. A pending event keeps its
+    // immutable routing revision until every original delivery exists.
+    let mut deferred = false;
+    let mut permanent = false;
+    let mut pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
+    let now = db::now();
     for (target, mapped) in plan {
+        // A durable receipt survives DLQ discard and delivery retention.
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM fanout_receipts WHERE event_id=? AND destination=?)",
+        )
+        .bind(&id)
+        .bind(&target)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists != 0 {
+            continue;
+        }
         let d = cfg
             .destinations
             .get(&target)
             .ok_or_else(|| anyhow::anyhow!("missing snapshot destination"))?;
         let snapshot = serde_json::to_string(d)?;
-        extra += snapshot.len() as i64 + mapped.as_ref().map_or(0, |b| b.len() as i64);
-        targets.push((target, mapped, d.max_attempts, snapshot));
-    }
-    let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
-        .fetch_one(&mut *tx)
-        .await?;
-    let stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
-    let mut destination_full = false;
-    for (target, mapped, _, snapshot) in &targets {
+        let extra = snapshot.len() as i64 + mapped.as_ref().map_or(0, |b| b.len() as i64);
+        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64 + snapshot.len() as i64;
+        if charge > a.cfg.destination_byte_limit(&target) || extra > a.cfg.max_stored_bytes {
+            permanent = true;
+            continue;
+        }
         let n: i64 = sqlx::query_scalar(
             "SELECT coalesce((SELECT outstanding FROM capacity_destination WHERE destination=?),0)",
         )
-        .bind(target)
+        .bind(&target)
         .fetch_one(&mut *tx)
         .await?;
         let bytes: i64 = sqlx::query_scalar(DESTINATION_BYTES)
-            .bind(target)
+            .bind(&target)
             .fetch_one(&mut *tx)
             .await?;
-        let charge = mapped.as_ref().map_or(body.len(), |b| b.len()) as i64 + snapshot.len() as i64;
-        if charge > a.cfg.destination_byte_limit(target) {
-            sqlx::query("UPDATE events SET processing_state='failed',processing_error='single delivery exceeds destination byte limit' WHERE id=?").bind(&id).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(true);
-        }
-        if n >= a.cfg.destination_pending_limit(target)
-            || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(target)
+        if n >= a.cfg.destination_pending_limit(&target)
+            || bytes.saturating_add(charge) > a.cfg.destination_byte_limit(&target)
+            || pending >= a.cfg.max_pending
+            || stored.saturating_add(extra) > a.cfg.max_stored_bytes
+            || !crate::resilience::disk_ok(a)
         {
-            destination_full = true;
-            break;
+            deferred = true;
+            continue;
         }
-    }
-    if targets.len() as i64 > a.cfg.max_pending || extra > a.cfg.max_stored_bytes {
-        sqlx::query("UPDATE events SET processing_state='failed',processing_error='fan-out exceeds configured capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Ok(true);
-    }
-    if destination_full
-        || !crate::resilience::storage_admits(a)
-        || stored + extra > a.cfg.max_stored_bytes
-        || pending + targets.len() as i64 > a.cfg.max_pending
-    {
-        // Keep the original revision and defer without blocking other eligible events.
-        sqlx::query("UPDATE events SET processing_state='pending',processing_error='waiting for delivery capacity',processing_next_at=? WHERE id=?").bind(db::now()+30).bind(&id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Ok(true);
-    }
-    let now = db::now();
-    for (target, mapped, max, snapshot) in targets {
         let did = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,config_revision_snapshot) VALUES(?,?,?,'pending',?,?,?,?,?)").bind(&did).bind(&id).bind(target).bind(i64::from(max)).bind(now).bind(now).bind(snapshot).bind(revision).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,config_revision_snapshot) VALUES(?,?,?,'pending',?,?,?,?,?)").bind(&did).bind(&id).bind(&target).bind(i64::from(d.max_attempts)).bind(now).bind(now).bind(snapshot).bind(revision).execute(&mut *tx).await?;
         if let Some(b) = mapped {
             sqlx::query("INSERT INTO delivery_payloads(delivery_id,body) VALUES(?,?)")
                 .bind(&did)
@@ -131,6 +125,13 @@ async fn process(a: &App) -> anyhow::Result<bool> {
                 .execute(&mut *tx)
                 .await?;
         }
+        pending += 1;
+        stored += extra;
+    }
+    if deferred {
+        sqlx::query("UPDATE events SET processing_state='pending',processing_error='waiting for delivery capacity',processing_next_at=? WHERE id=?").bind(now+30).bind(&id).execute(&mut *tx).await?;
+    } else if permanent {
+        sqlx::query("UPDATE events SET processing_state='failed',processing_error='one or more destinations exceed configured capacity' WHERE id=?").bind(&id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     a.delivery_wake.notify_waiters();
@@ -163,7 +164,7 @@ pub async fn reprocess(State(a): State<App>, Path(id): Path<String>, h: HeaderMa
     })?)
     .execute(&mut *tx)
     .await?;
-    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=? WHERE id=? AND processing_state='failed'").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
+    let n=sqlx::query("UPDATE events SET processing_state='pending',processing_error=NULL,processing_next_at=0,config_revision=? WHERE id=? AND processing_state='failed' AND NOT EXISTS(SELECT 1 FROM fanout_receipts WHERE event_id=events.id)").bind(snapshot.revision).bind(&id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(error(StatusCode::CONFLICT, "event is not failed"));
     }
