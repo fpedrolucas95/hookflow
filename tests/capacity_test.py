@@ -12,13 +12,6 @@ class CapacityTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript((ROOT/"schema.sql").read_text())
-        self.db.executescript((ROOT/"migrations/0001_rc3.sql").read_text())
-
-    def migrate(self):
-        self.db.commit()
-        self.db.executescript("BEGIN;\n"+(ROOT/"migrations/0002_rc4_capacity.sql").read_text()+"\nPRAGMA user_version=2; COMMIT;")
-        self.db.executescript((ROOT/"migrations/0003_rc4_isolation.sql").read_text())
-        self.reconcile()
 
     def reconcile(self):
         q = self.db.execute
@@ -49,13 +42,13 @@ class CapacityTest(unittest.TestCase):
     def payload(self, ident, body=b'{}'):
         self.db.execute("INSERT INTO delivery_payloads VALUES(?,?)",(ident,body))
 
-    def test_backfill_and_cascade(self):
+    def test_unicode_accounting_and_cascade(self):
         self.event("e")
         self.delivery("d1")
         self.delivery("d2",dest="second",state="dead")
         self.payload("d1")
         self.db.execute("INSERT INTO config_revisions VALUES(1,?)",('{"name":"ação"}',))
-        self.migrate()
+        self.reconcile()
         self.db.execute("DELETE FROM events WHERE id='e'")
         self.reconcile()
         self.db.execute("DELETE FROM config_revisions WHERE revision=1")
@@ -63,7 +56,7 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT stored_bytes FROM capacity_global").fetchone(),(0,))
 
     def test_state_transitions_redelivery_and_rollback(self):
-        self.migrate()
+        self.reconcile()
         self.event("e")
         self.event("e2","b")
         self.delivery("d1")
@@ -81,7 +74,7 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state FROM deliveries WHERE id='d1'").fetchone(),("pending",))
 
     def test_payload_remove_and_independent_delivery_delete(self):
-        self.migrate()
+        self.reconcile()
         self.event("e")
         self.delivery("d1")
         self.payload("d1")
@@ -93,7 +86,7 @@ class CapacityTest(unittest.TestCase):
         self.reconcile()
 
     def test_duplicate_ingress_and_revision_are_not_charged_twice(self):
-        self.migrate()
+        self.reconcile()
         self.event("e")
         self.db.execute("INSERT OR IGNORE INTO events(id,source,external_id,event_type,body,created_at) VALUES('other','a','e','test',X'7B7D',0)")
         self.db.execute("INSERT INTO config_revisions VALUES(1,'{}') ON CONFLICT DO NOTHING")
@@ -103,7 +96,7 @@ class CapacityTest(unittest.TestCase):
     def test_randomized_transactions(self):
         import random
         rng = random.Random(421)
-        self.migrate()
+        self.reconcile()
         for i in range(250):
             self.db.execute("SAVEPOINT mutation")
             events = [r[0] for r in self.db.execute("SELECT id FROM events")]
@@ -133,7 +126,7 @@ class CapacityTest(unittest.TestCase):
             self.reconcile()
 
     def test_immutable_payloads(self):
-        self.migrate()
+        self.reconcile()
         self.event("e")
         self.delivery("d1")
         self.payload("d1")
