@@ -118,10 +118,11 @@ async fn process(a: &App) -> anyhow::Result<bool> {
             continue;
         }
         let did = Uuid::new_v4().to_string();
+        let endpoint = crate::resilience::endpoint_key(&target, &d.url);
         let window = d.retry_window_seconds.unwrap_or(a.cfg.retry_window_seconds);
         let base = d.retry_base_seconds.unwrap_or(a.cfg.retry_base_seconds);
         let cap = d.retry_cap_seconds.unwrap_or(a.cfg.retry_cap_seconds).max(base);
-        sqlx::query("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,config_revision_snapshot,retry_deadline,retry_base,retry_cap,retry_window) VALUES(?,?,?,'pending',?,?,?,?,?,?,?,?,?)").bind(&did).bind(&id).bind(&target).bind(i64::from(d.max_attempts)).bind(now).bind(now).bind(snapshot).bind(revision).bind(now+window).bind(base).bind(cap).bind(window).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO deliveries(id,event_id,destination,state,max_attempts,next_at,updated_at,destination_snapshot,config_revision_snapshot,retry_deadline,retry_base,retry_cap,retry_window,endpoint_key) VALUES(?,?,?,'pending',?,?,?,?,?,?,?,?,?,?)").bind(&did).bind(&id).bind(&target).bind(i64::from(d.max_attempts)).bind(now).bind(now).bind(snapshot).bind(revision).bind(now+window).bind(base).bind(cap).bind(window).bind(endpoint).execute(&mut *tx).await?;
         if let Some(b) = mapped {
             sqlx::query("INSERT INTO delivery_payloads(delivery_id,body) VALUES(?,?)")
                 .bind(&did)
