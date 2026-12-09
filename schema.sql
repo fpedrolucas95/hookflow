@@ -194,4 +194,5 @@ CREATE TABLE deduplication_keys (
 CREATE INDEX deduplication_expiry ON deduplication_keys(expires_at);
 
 CREATE INDEX deliveries_retry_deadline ON deliveries(retry_deadline) WHERE state='pending';
-PRAGMA user_version = 7;
+CREATE TABLE managed_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL);
+PRAGMA user_version = 8;

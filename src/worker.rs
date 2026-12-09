@@ -221,7 +221,8 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     let Some(d) = snapshot.and_then(|s| serde_json::from_str::<config::Destination>(s).ok()) else {
         return DeliveryOutcome::failure(false, "missing destination snapshot");
     };
-    if a.policy.validate_destination(name, &d).is_err() {
+    let managed = a.managed.read().await;
+    if a.policy.read().await.validate_destination(name, &d).is_err() {
         return DeliveryOutcome::failure(false, "destination no longer authorized");
     }
     let client = match a.egress.client(&a.cfg, &d.url).await {
@@ -229,7 +230,7 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
         Err(e) => return DeliveryOutcome::failure(e.retry, e.message),
     };
     let signature = if let Some(env) = &d.signing_env {
-        match config::secret(env).and_then(|s| crate::protocol::signing_key(&s)) {
+        match crate::managed::resolve(&managed,env).and_then(|s| crate::protocol::signing_key(&s)) {
             Ok(key) => Some(crate::protocol::sign(&key, id, db::now(), &body)),
             Err(_) => {
                 return DeliveryOutcome::failure(false, "destination signing key unavailable")
@@ -256,11 +257,12 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
             .header("webhook-signature", signature);
     }
     if let Some(env) = &d.bearer_env {
-        match config::secret(env) {
+        match crate::managed::resolve(&managed,env) {
             Ok(s) => request = request.bearer_auth(s),
             Err(_) => return DeliveryOutcome::failure(false, "destination credential unavailable"),
         }
     }
+    drop(managed);
     match request.send().await {
         Ok(mut r) => {
             let status = r.status();

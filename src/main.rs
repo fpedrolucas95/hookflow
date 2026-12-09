@@ -5,6 +5,7 @@ mod engine;
 mod inbox;
 mod integrations;
 mod limits;
+mod managed;
 mod observability;
 mod playground;
 mod protocol;
@@ -32,7 +33,9 @@ pub struct App {
     pool: SqlitePool,
     limits: Arc<limits::Limiter>,
     integrations: Arc<tokio::sync::RwLock<integrations::Snapshot>>,
-    policy: Arc<config::Policy>,
+    policy: Arc<tokio::sync::RwLock<config::Policy>>,
+    base_policy: Arc<config::Policy>,
+    managed: Arc<tokio::sync::RwLock<managed::Managed>>,
     egress: Arc<egress::ClientCache>,
     lab: Arc<playground::Lab>,
     http_slots: Arc<tokio::sync::Semaphore>,
@@ -78,7 +81,7 @@ async fn ingress(
         .sources
         .get(&source)
         .ok_or(error(StatusCode::NOT_FOUND, "unknown source"))?;
-    let secret = config::secret(&s.secret_env)
+    let secret = managed::resolve(&*a.managed.read().await, &s.secret_env)
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "configuration unavailable"))?;
     if !security::authenticate(s.kind, &secret, &h, &body, db::now()) {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid authentication"));
@@ -342,14 +345,18 @@ async fn main() -> anyhow::Result<()> {
         .open(lock_path)?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
     let pool = db::open(&cfg.database).await?;
-    let policy = Arc::new(config::Policy::from_config(&cfg)?);
+    let base_policy = Arc::new(config::Policy::from_config(&cfg)?);
+    let managed = managed::load(&pool).await?;
+    let policy = managed::policy(&base_policy, &managed)?;
     let snapshot = integrations::load(&pool, cfg.seed(), &policy).await?;
     let app = App {
         cfg: cfg.clone(),
         pool,
         limits: Arc::new(limits::Limiter::new(cfg.requests_per_minute)),
         integrations: Arc::new(tokio::sync::RwLock::new(snapshot)),
-        policy,
+        policy: Arc::new(tokio::sync::RwLock::new(policy)),
+        base_policy,
+        managed: Arc::new(tokio::sync::RwLock::new(managed)),
         egress: Arc::new(egress::ClientCache::default()),
         lab: Arc::new(playground::Lab::default()),
         http_slots: Arc::new(tokio::sync::Semaphore::new(cfg.max_http_concurrency)),
@@ -373,6 +380,7 @@ async fn main() -> anyhow::Result<()> {
             "/hooks/{source}",
             post(ingress).layer(DefaultBodyLimit::max(cfg.max_payload_bytes)),
         )
+        .route("/admin/managed", get(managed::get).post(managed::change).layer(DefaultBodyLimit::max(16384)))
         .route("/admin/test-event", post(test_event).layer(DefaultBodyLimit::max(cfg.max_payload_bytes + 4096)))
         .route("/admin/destination-control", get(resilience::list))
         .route(
@@ -486,7 +494,7 @@ async fn simulate(State(a): State<App>, h: HeaderMap, body: Bytes) -> ApiResult 
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid simulation JSON"))?;
     let active = a.integrations.read().await;
     let config = request.draft.as_ref().unwrap_or(&active.integrations);
-    if request.draft.is_some() && a.policy.validate(config).is_err() {
+    if request.draft.is_some() && a.policy.read().await.validate(config).is_err() {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid draft configuration",

@@ -285,14 +285,14 @@ fn parse_destination(url: &str) -> Result<reqwest::Url> {
 fn origin(url: &str) -> Result<String> {
     Ok(parse_destination(url)?.origin().ascii_serialization())
 }
-fn declared_origin(url: &str) -> Result<String> {
+pub(crate) fn declared_origin(url: &str) -> Result<String> {
     let u = parse_destination(url)?;
     if u.path() != "/" || u.query().is_some() {
         bail!("allowlist entries must be origins, not paths");
     }
     Ok(u.origin().ascii_serialization())
 }
-fn env_name(name: &str) -> Result<()> {
+pub(crate) fn env_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 128
         || !name
@@ -396,7 +396,7 @@ impl Policy {
             if d.bearer_env.as_ref() == Some(env) {
                 bail!("destination {name}: signing and bearer credentials must differ");
             }
-            crate::protocol::signing_key(&secret(env)?)?;
+            if !env.starts_with("HF_MANAGED_") { crate::protocol::signing_key(&secret(env)?)?; }
         }
         Ok(())
     }
