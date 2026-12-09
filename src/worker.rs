@@ -54,6 +54,7 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
     ] {
         sqlx::query(sql).bind(&names).execute(&a.pool).await?;
     }
+    sqlx::query("DELETE FROM endpoint_circuit WHERE NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.endpoint_key=endpoint_circuit.endpoint_key) AND open_until<=?").bind(db::now()).execute(&a.pool).await?;
     // Reclaim reusable WAL disk space; never VACUUM in the worker loop.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&a.pool)
@@ -62,13 +63,13 @@ async fn cleanup(a: &App) -> anyhow::Result<()> {
 }
 // The next due time includes retry deadlines, circuit reopening and expired leases.
 async fn next_wait(a: &App) -> anyhow::Result<Duration> {
-    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT retry_deadline AS due FROM deliveries WHERE state='pending' UNION ALL SELECT max(d.next_at,coalesce(c.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
+    let due: Option<i64> = sqlx::query_scalar("SELECT min(due) FROM (SELECT lease_until AS due FROM deliveries WHERE state='running' UNION ALL SELECT retry_deadline AS due FROM deliveries WHERE state='pending' UNION ALL SELECT max(d.next_at,coalesce(ec.open_until,0)) AS due FROM deliveries d LEFT JOIN destination_control c ON c.destination=d.destination LEFT JOIN endpoint_circuit ec ON ec.endpoint_key=d.endpoint_key WHERE d.state='pending' AND d.attempts<d.max_attempts AND coalesce(c.paused,0)=0 AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running'))").fetch_one(&a.pool).await?;
     let seconds = due.map_or(30, |at| (at - db::now()).clamp(1, 30));
     Ok(Duration::from_secs(seconds as u64))
 }
 async fn process(a: &App) -> anyhow::Result<bool> {
     let now = db::now();
-    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.retry_deadline<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND (c.paused=1 OR c.open_until>?1)) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
+    let available:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries d WHERE (d.state='running' AND d.lease_until<=?1) OR (d.state='pending' AND d.retry_deadline<=?1) OR (d.state='pending' AND d.next_at<=?1 AND d.attempts<d.max_attempts AND NOT EXISTS(SELECT 1 FROM destination_control c WHERE c.destination=d.destination AND c.paused=1) AND NOT EXISTS(SELECT 1 FROM endpoint_circuit ec WHERE ec.endpoint_key=d.endpoint_key AND ec.open_until>?1) AND NOT EXISTS(SELECT 1 FROM deliveries r WHERE r.destination=d.destination AND r.state='running')))").bind(now).fetch_one(&a.pool).await?;
     if available == 0 {
         return Ok(false);
     }
@@ -98,6 +99,7 @@ async fn process(a: &App) -> anyhow::Result<bool> {
 async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Result<()> {
     let event_id: String = r.get("event_id");
     let dest: String = r.get("destination");
+    let endpoint: String = r.get("endpoint_key");
     let attempts: i64 = r.get("attempts");
     let max: i64 = r.get("max_attempts");
     let e=sqlx::query("SELECT e.source,e.event_type,coalesce(p.body,e.body) AS body FROM events e LEFT JOIN delivery_payloads p ON p.delivery_id=? WHERE e.id=?").bind(id).bind(&event_id).fetch_one(&a.pool).await?;
@@ -156,10 +158,10 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     }
     sqlx::query("INSERT INTO delivery_attempts(delivery_id,attempt,at,outcome,success,duration_ms,http_status) VALUES(?,?,?,?,?,?,?)").bind(id).bind(attempt).bind(now).bind(&message).bind(ok).bind(duration_ms).bind(http_status).execute(&mut *tx).await?;
     if ok {
-        sqlx::query("INSERT INTO destination_control(destination,failures,open_until) VALUES(?,0,0) ON CONFLICT(destination) DO UPDATE SET failures=0,open_until=0").bind(&dest).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO endpoint_circuit(endpoint_key,failures,open_until) VALUES(?,0,0) ON CONFLICT(endpoint_key) DO UPDATE SET failures=0,open_until=0").bind(&endpoint).execute(&mut *tx).await?;
     } else if retry {
         sqlx::query(include_str!("../sql/circuit_failure.sql"))
-            .bind(&dest)
+            .bind(&endpoint)
             .bind(now)
             .bind(retry_after.unwrap_or(0).clamp(0, 86400))
             .bind(a.cfg.circuit_failure_threshold)
