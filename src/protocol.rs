@@ -67,19 +67,19 @@ pub async fn redeliver(
     // Dead letters can be recovered in place without duplicating stored bytes.
     let recovered = sqlx::query("UPDATE deliveries SET state='pending',attempts=0,next_at=?,updated_at=?,last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=? AND state='dead' AND destination_snapshot IS NOT NULL").bind(now).bind(now).bind(&parent).execute(&mut *tx).await?.rows_affected();
     if recovered != 0 {
-        let pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
-            .fetch_one(&mut *tx)
-            .await?;
+        let pending: i64 =
+            sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await?;
         let name: String = sqlx::query_scalar("SELECT destination FROM deliveries WHERE id=?")
             .bind(&parent)
             .fetch_one(&mut *tx)
             .await?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT outstanding FROM capacity_destination WHERE destination=?",
-        )
-        .bind(&name)
-        .fetch_one(&mut *tx)
-        .await?;
+        let active: i64 =
+            sqlx::query_scalar("SELECT outstanding FROM capacity_destination WHERE destination=?")
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
         if pending > a.cfg.max_pending || active > a.cfg.destination_pending_limit(&name) {
             return Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
