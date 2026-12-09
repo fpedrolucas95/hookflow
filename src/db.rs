@@ -33,43 +33,18 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version > 3 {
-        anyhow::bail!("database schema is newer than this HookFlow binary");
-    }
     if version == 0 {
         let existing: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_one(&mut *tx)
         .await?;
-        if existing != 0 {
-            anyhow::bail!("unversioned database; use a new database path");
-        }
+        anyhow::ensure!(existing == 0, "use a new HookFlow database path");
         sqlx::raw_sql(include_str!("../schema.sql"))
             .execute(&mut *tx)
             .await?;
-        sqlx::raw_sql(include_str!("../migrations/0001_rc3.sql"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("PRAGMA user_version = 1")
-            .execute(&mut *tx)
-            .await?;
-    }
-    if version < 2 {
-        sqlx::raw_sql(include_str!("../migrations/0002_rc4_capacity.sql"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("PRAGMA user_version = 2")
-            .execute(&mut *tx)
-            .await?;
-    }
-    if version < 3 {
-        sqlx::raw_sql(include_str!("../migrations/0003_rc4_isolation.sql"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("PRAGMA user_version = 3")
-            .execute(&mut *tx)
-            .await?;
+    } else {
+        anyhow::ensure!(version == 4, "unsupported HookFlow schema; use a new database path");
     }
     tx.commit().await?;
     Ok(())
