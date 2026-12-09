@@ -50,3 +50,6 @@ __pycache__/
 assets-before-playground/
 assets-old/
 apply-playground*.py
+
+# Track the public backup configuration template, never real credentials.
+!/deploy/backup.example.env
