@@ -134,7 +134,7 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
     } else {
         "dead"
     };
-    let delay = retry_delay(attempt, retry_after);
+    let delay = retry_delay(attempt, retry_after, a.cfg.retry_base_seconds, a.cfg.retry_cap_seconds);
     let token: String = r.get("lease_token");
     let mut tx = a.pool.begin().await?;
     let n = sqlx::query(include_str!("../sql/finish.sql"))
@@ -159,6 +159,8 @@ async fn finish(a: &App, r: &sqlx::sqlite::SqliteRow, id: &str) -> anyhow::Resul
             .bind(&dest)
             .bind(now)
             .bind(retry_after.unwrap_or(0).clamp(0, 86400))
+            .bind(a.cfg.circuit_failure_threshold)
+            .bind(a.cfg.circuit_cooldown_seconds)
             .execute(&mut *tx)
             .await?;
     }
@@ -294,26 +296,20 @@ async fn send(a: &App, delivery: DeliveryRequest<'_>) -> DeliveryOutcome {
     }
 }
 
-fn retry_delay(attempt: i64, retry_after: Option<i64>) -> i64 {
-    let base = match attempt {
-        1 => 10,
-        2 => 60,
-        3 => 300,
-        4 => 900,
-        5 => 3600,
-        6 => 14400,
-        _ => 28800,
-    };
-    let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (base / 5) / 255;
-    (base + jitter).max(retry_after.unwrap_or(0).min(86400))
+fn retry_delay(attempt: i64, retry_after: Option<i64>, base: i64, cap: i64) -> i64 {
+    let shift = attempt.saturating_sub(1).clamp(0, 20) as u32;
+    let delay = base.saturating_mul(1i64 << shift).min(cap);
+    let jitter = i64::from(uuid::Uuid::new_v4().as_bytes()[0]) * (delay / 5) / 255;
+    (delay + jitter).min(cap).max(retry_after.unwrap_or(0).min(86400))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn retry_floor() {
-        assert!(retry_delay(1, None) >= 10);
-        assert!(retry_delay(2, Some(120)) >= 120);
-        assert!(retry_delay(7, None) >= 28800);
+        assert!(retry_delay(1, None, 10, 28800) >= 10);
+        assert!(retry_delay(2, Some(120), 10, 28800) >= 120);
+        assert!(retry_delay(20, None, 10, 28800) == 28800);
     }
 }
