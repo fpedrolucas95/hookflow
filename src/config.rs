@@ -41,6 +41,10 @@ pub struct Config {
     pub circuit_failure_threshold: i64,
     #[serde(default = "default_circuit_cooldown")]
     pub circuit_cooldown_seconds: i64,
+    #[serde(default = "default_retry_window")]
+    pub retry_window_seconds: i64,
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_seconds: u64,
     /// Opt-in retention for terminal failures; absent means retain indefinitely.
     pub failure_retention_days: Option<i64>,
     #[serde(default = "default_http_concurrency")]
@@ -90,6 +94,12 @@ pub struct Destination {
     pub signing_env: Option<String>,
     pub allow_http: Option<bool>,
     pub max_attempts: u32,
+    #[serde(default)]
+    pub retry_window_seconds: Option<i64>,
+    #[serde(default)]
+    pub retry_base_seconds: Option<i64>,
+    #[serde(default)]
+    pub retry_cap_seconds: Option<i64>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +117,12 @@ fn default_dedup_days() -> i64 {
 }
 fn default_dedup_limit() -> i64 {
     100000
+}
+fn default_retry_window() -> i64 {
+    86400
+}
+fn default_request_timeout() -> u64 {
+    30
 }
 fn default_retry_base() -> i64 {
     10
@@ -163,6 +179,8 @@ impl Config {
             || !(1..=365).contains(&c.retention_days)
             || !(1..=365).contains(&c.deduplication_days)
             || !(1..=1000000).contains(&c.max_deduplication_keys)
+            || !(1..=604800).contains(&c.retry_window_seconds)
+            || !(1..=120).contains(&c.request_timeout_seconds)
             || !(1..=3600).contains(&c.retry_base_seconds)
             || !(c.retry_base_seconds..=86400).contains(&c.retry_cap_seconds)
             || !(1..=100).contains(&c.circuit_failure_threshold)
@@ -359,6 +377,12 @@ impl Policy {
         if !(1..=20).contains(&d.max_attempts) {
             bail!("destination {name}: invalid max_attempts");
         }
+        if d.retry_window_seconds.is_some_and(|n| !(1..=604800).contains(&n))
+            || d.retry_base_seconds.is_some_and(|n| !(1..=3600).contains(&n))
+            || d.retry_cap_seconds.is_some_and(|n| !(3600..=86400).contains(&n))
+        {
+            bail!("destination {name}: invalid retry policy");
+        }
         for env in [&d.bearer_env, &d.signing_env].into_iter().flatten() {
             if !self
                 .destination_credentials
@@ -451,6 +475,9 @@ mod policy_tests {
                     signing_env: None,
                     allow_http: None,
                     max_attempts: 3,
+                    retry_window_seconds: None,
+                    retry_base_seconds: None,
+                    retry_cap_seconds: None,
                 },
             )]),
             routes: vec![],
