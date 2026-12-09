@@ -69,9 +69,10 @@ async fn process(a: &App) -> anyhow::Result<bool> {
     // immutable routing revision until every original delivery exists.
     let mut deferred = false;
     let mut permanent = false;
-    let mut pending: i64 = sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
-        .fetch_one(&mut *tx)
-        .await?;
+    let mut pending: i64 =
+        sqlx::query_scalar("SELECT pending FROM capacity_global WHERE singleton=1")
+            .fetch_one(&mut *tx)
+            .await?;
     let mut stored: i64 = sqlx::query_scalar(STORED_BYTES).fetch_one(&mut *tx).await?;
     let now = db::now();
     for (target, mapped) in plan {
