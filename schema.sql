@@ -175,3 +175,5 @@ CREATE TRIGGER quota_delivery_delete BEFORE DELETE ON deliveries BEGIN
  WHERE destination=OLD.destination;
  DELETE FROM capacity_destination WHERE destination=OLD.destination AND deliveries=0;
 END;
+
+PRAGMA user_version = 4;
