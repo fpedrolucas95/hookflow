@@ -15,7 +15,7 @@ class SchemaTest(unittest.TestCase):
 
     def test_schema_version_and_foreign_keys(self):
         self.db.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")
-        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (6,))
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (7,))
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(self.db.execute("SELECT events,pending,stored_bytes FROM capacity_global").fetchone(), (0, 0, 0))
 
