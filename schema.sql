@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
  destination TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','running','delivered','dead')),
  attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
  next_at INTEGER NOT NULL, last_error TEXT, updated_at INTEGER NOT NULL,
+ endpoint_key TEXT NOT NULL DEFAULT '',
  retry_deadline INTEGER NOT NULL DEFAULT 9223372036854775807,
  retry_base INTEGER NOT NULL DEFAULT 10 CHECK(retry_base>0),
  retry_cap INTEGER NOT NULL DEFAULT 28800 CHECK(retry_cap>=retry_base),
@@ -63,6 +64,8 @@ CREATE TABLE IF NOT EXISTS destination_control (
  destination TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
  failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0), open_until INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE endpoint_circuit(endpoint_key TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0), open_until INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX deliveries_endpoint_running ON deliveries(endpoint_key) WHERE state='running';
 CREATE TABLE IF NOT EXISTS operational_audit (
  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL
 );
@@ -191,4 +194,4 @@ CREATE TABLE deduplication_keys (
 CREATE INDEX deduplication_expiry ON deduplication_keys(expires_at);
 
 CREATE INDEX deliveries_retry_deadline ON deliveries(retry_deadline) WHERE state='pending';
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
