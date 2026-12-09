@@ -20,8 +20,8 @@ class SchedulerTest(unittest.TestCase):
         self.inbox = scheduler_sql("src/inbox.rs")
 
     def delivery(self, ident, destination, state="pending", due=100, lease=None, attempts=0):
-        self.db.execute("INSERT INTO deliveries(id,event_id,destination,state,attempts,max_attempts,next_at,updated_at,lease_until,parent_delivery_id) VALUES(?,'e',?,?,?,3,?,1,?,'parent')",
-                        (ident,destination,state,attempts,due,lease))
+        self.db.execute("INSERT INTO deliveries(id,event_id,destination,state,attempts,max_attempts,next_at,updated_at,lease_until,parent_delivery_id,endpoint_key) VALUES(?,'e',?,?,?,3,?,1,?,'parent',?)",
+                        (ident,destination,state,attempts,due,lease,destination))
 
     def deadline(self):
         return self.db.execute(self.worker).fetchone()[0]
@@ -34,7 +34,8 @@ class SchedulerTest(unittest.TestCase):
         self.delivery("a","a",due=100)
         self.delivery("b","b",due=50)
         self.delivery("c","c",due=20)
-        self.db.execute("INSERT INTO destination_control(destination,paused,open_until) VALUES('b',0,200),('c',1,0)")
+        self.db.execute("INSERT INTO destination_control(destination,paused) VALUES('b',0),('c',1)")
+        self.db.execute("INSERT INTO endpoint_circuit(endpoint_key,open_until) VALUES('b',200)")
         self.assertEqual(self.deadline(),100)
         self.db.execute("UPDATE destination_control SET paused=1 WHERE destination='a'") 
         self.db.execute("INSERT OR REPLACE INTO destination_control(destination,paused) VALUES('a',1)")
