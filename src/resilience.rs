@@ -17,11 +17,19 @@ pub fn disk_ok(a: &App) -> bool {
         .unwrap_or(std::path::Path::new("."));
     fs2::available_space(parent).is_ok_and(|n| n >= a.cfg.min_free_bytes)
 }
-pub fn storage_admits(a: &App) -> bool {
+// Account for reusable SQLite pages instead of treating the file high-water
+// mark as live data. The filesystem free-space reserve remains independent.
+pub async fn storage_admits(a: &App, conn: &mut sqlx::SqliteConnection) -> bool {
     if !disk_ok(a) {
         return false;
     }
-    let bytes = ["", "-wal", "-shm"].iter().try_fold(0u64, |sum, suffix| {
+    let used: Result<i64, _> = sqlx::query_scalar(
+        "SELECT (p.page_count-f.freelist_count)*s.page_size FROM pragma_page_count p,pragma_freelist_count f,pragma_page_size s",
+    )
+    .fetch_one(conn)
+    .await;
+    let Ok(used) = used else { return false };
+    let sidecars = ["-wal", "-shm"].iter().try_fold(0u64, |sum, suffix| {
         let mut path = a.cfg.database.as_os_str().to_os_string();
         path.push(suffix);
         match std::fs::metadata(path) {
@@ -30,7 +38,7 @@ pub fn storage_admits(a: &App) -> bool {
             Err(_) => None,
         }
     });
-    bytes.is_some_and(|n| n < a.cfg.max_database_bytes)
+    sidecars.is_some_and(|n| n.saturating_add(used.max(0) as u64) < a.cfg.max_database_bytes)
 }
 pub async fn list(State(a): State<App>, h: HeaderMap) -> ApiResult {
     admin(&a, &h)?;
